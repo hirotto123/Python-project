@@ -1,0 +1,13 @@
+venv/
+env/
+.venv/
+__pycache__/
+*.py[cod]
+.cache/
+.huggingface/
+data/uploads/
+*.tmp
+.vscode/settings.json
+.idea/
+.env
+*.key
