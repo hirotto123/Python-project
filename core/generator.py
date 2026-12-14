@@ -65,17 +65,3 @@ class Generator:
         
         response = self.tokenizer.batch_decode(generated_ids, skip_special_tokens=True)[0]
         return response
-
-
-if __name__ == "__main__":
-    generator = Generator()
-    
-    query = "Что такое Python?"
-    context_chunks = [
-        {"text": "Python - это высокоуровневый язык программирования", "metadata": {"source": "test.txt"}},
-        {"text": "Python создан Гвидо ван Россумом в 1991 году", "metadata": {"source": "test.txt"}}
-    ]
-    
-    answer = generator.generate_answer(query, context_chunks)
-    print(f"\nВопрос: {query}")
-    print(f"Ответ: {answer}")

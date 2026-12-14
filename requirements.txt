@@ -101,3 +101,6 @@ websockets==17.4
 yarl==1.25.1
 sentence-transformers
 chromadb
+transformers
+torch
+accelerate
