@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from .docx_parser import parse_docx
+from .ocr_parser import parse_image
 from .pdf_parser import parse_pdf
 from .text_parser import parse_text
 
@@ -9,6 +10,9 @@ PARSERS = {
     ".md": parse_text,
     ".pdf": parse_pdf,
     ".docx": parse_docx,
+    ".png": parse_image,
+    ".jpg": parse_image,
+    ".jpeg": parse_image,
 }
 
 
