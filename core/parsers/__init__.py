@@ -1,10 +1,12 @@
 from pathlib import Path
 
+from .pdf_parser import parse_pdf
 from .text_parser import parse_text
 
 PARSERS = {
     ".txt": parse_text,
     ".md": parse_text,
+    ".pdf": parse_pdf,
 }
 
 
