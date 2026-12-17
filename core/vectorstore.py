@@ -19,14 +19,18 @@ class VectorStore:
     ):
         ids = [str(uuid.uuid4()) for _ in chunks]
         self.collection.add(
-            documents=chunks, embeddings=embeddings, metadatas=metadata, ids=ids
+            documents=chunks,
+            embeddings=embeddings,
+            metadatas=metadata,
+            ids=ids,
         )
 
     def search(
         self, query_embedding: list[float], top_k: int = 3
     ) -> list[dict[str, Any]]:
         results = self.collection.query(
-            query_embeddings=[query_embedding], n_results=top_k
+            query_embeddings=[query_embedding],
+            n_results=top_k,
         )
 
         formatted_results = []
@@ -43,39 +47,6 @@ class VectorStore:
     def count(self) -> int:
         return self.collection.count()
 
-
-if __name__ == "__main__":
-    # Создай объект
-    store = VectorStore()
-
-    # Тестовые данные
-    chunks = [
-        "Python - это язык программирования",
-        "Машины работают на бензине",
-        "Искусственный интеллект развивается быстро",
-    ]
-
-    # Эмбеддинги (заглушки для теста)
-    embeddings = [[0.1] * 384, [0.2] * 384, [0.3] * 384]
-
-    # Метаданные
-    metadata = [
-        {"source": "test.txt", "type": "text"},
-        {"source": "test.txt", "type": "text"},
-        {"source": "test.txt", "type": "text"},
-    ]
-
-    # Добавь документы
-    store.add_documents(chunks, embeddings, metadata)
-    print(f"Добавлено документов: {store.count()}")
-
-    # Тест поиска
-    query_embedding = [0.15] * 384
-    results = store.search(query_embedding, top_k=2)
-
-    print(f"\nНайдено результатов: {len(results)}")
-    for i, result in enumerate(results):
-        print(f"Результат {i + 1}:")
-        print(f"  Текст: {result['text'][:50]}...")
-        print(f"  Расстояние: {result['distance']:.3f}")
-        print(f"  Метаданные: {result['metadata']}")
+    def has_file(self, file_hash: str) -> bool:
+        result = self.collection.get(where={"file_hash": file_hash}, limit=1)
+        return len(result["ids"]) > 0
