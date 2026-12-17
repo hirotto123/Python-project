@@ -1,5 +1,6 @@
 from pathlib import Path
 
+from .docx_parser import parse_docx
 from .pdf_parser import parse_pdf
 from .text_parser import parse_text
 
@@ -7,6 +8,7 @@ PARSERS = {
     ".txt": parse_text,
     ".md": parse_text,
     ".pdf": parse_pdf,
+    ".docx": parse_docx,
 }
 
 

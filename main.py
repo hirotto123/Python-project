@@ -13,6 +13,7 @@ from core.vectorstore import VectorStore
 
 UPLOADS_DIR = Path(__file__).parent / "data" / "uploads"
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+DEBUG = False
 
 print("Инициализация системы...")
 embedder = Embedder()  # загрузит модель эмбеддингов
@@ -84,9 +85,17 @@ def index_folder() -> None:
 
 def ask_question(question: str) -> str:
     query_embedding = embedder.embed_single(question)
-    context_chunks = vectorstore.search(query_embedding, top_k=3)
+    context_chunks = vectorstore.search(query_embedding, top_k=5)
     if not context_chunks:
         return "По вашему запросу информация не найдена"
+
+    if DEBUG:
+        for c in context_chunks:
+            meta = c["metadata"]
+            print(
+                f"[{c['distance']:.3f}] {meta['source']} стр.{meta.get('page')}: {c['text'][:80]!r}"
+            )
+
     return generator.generate_answer(question, context_chunks)
 
 
