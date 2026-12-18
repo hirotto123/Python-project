@@ -12,3 +12,4 @@ data/uploads/
 .env
 *.key
 chroma_db/
+data/
