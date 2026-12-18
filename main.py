@@ -13,6 +13,7 @@ from core.vectorstore import VectorStore
 
 UPLOADS_DIR = Path(__file__).parent / "data" / "uploads"
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+
 DEBUG = False
 
 print("Инициализация системы...")
@@ -83,6 +84,16 @@ def index_folder() -> None:
         index_file(p)
 
 
+def list_documents() -> list[dict]:
+    """Возвращает данные, а не печатает: тот же вызов потом пригодится боту."""
+    return vectorstore.list_files()
+
+
+def delete_document(name: str) -> int:
+    """Удаляет документ из базы по имени. Возвращает число удалённых чанков."""
+    return vectorstore.delete_file(name)
+
+
 def ask_question(question: str) -> str:
     query_embedding = embedder.embed_single(question)
     context_chunks = vectorstore.search(query_embedding, top_k=5)
@@ -101,7 +112,9 @@ def ask_question(question: str) -> str:
 
 if __name__ == "__main__":
     print("=== ЛОКАЛЬНЫЙ ВТОРОЙ МОЗГ ===")
-    print("Команды: 'add <текст>', 'ask <вопрос>', 'load <путь>', 'index', 'exit'\n")
+    print(
+        "Команды: 'add <текст>', 'ask <вопрос>', 'load <путь>', 'index', 'list', 'delete <имя файла>', 'exit'\n"
+    )
 
     while True:
         user_input = input("Вы: ").strip()
@@ -125,5 +138,27 @@ if __name__ == "__main__":
         elif user_input == "index":
             index_folder()
 
+        elif user_input == "list":
+            documents = list_documents()
+            if not documents:
+                print("База пуста\n")
+            else:
+                print(f"Документов в базе: {len(documents)}")
+                for i, doc in enumerate(documents, 1):
+                    print(f"  {i}. {doc['source']} ({doc['chunks']} чанков)")
+                print()
+
+        elif user_input.startswith("delete "):
+            name = user_input[7:].strip().strip('"')
+            removed = delete_document(name)
+            if removed:
+                print(f"Удалён {name}: {removed} чанков\n")
+            else:
+                print(
+                    f"Документ не найден: {name}. Посмотрите точное имя командой list\n"
+                )
+
         else:
-            print("Неизвестная команда. Используйте add, ask, load, index или exit.")
+            print(
+                "Неизвестная команда. Используйте add, ask, load, index, list, delete или exit."
+            )
