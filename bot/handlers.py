@@ -1,10 +1,10 @@
 ﻿import asyncio
+import hashlib
 import logging
+import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
-import hashlib
-import time
-
 
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatAction
@@ -17,11 +17,11 @@ from aiogram.types import CallbackQuery, Message
 from bot.config import UPLOADS_DIR
 from bot.keyboards import (
     BTN_ADD_TEXT,
-    BTN_ASK,
     BTN_CANCEL,
     BTN_DELETE,
     BTN_HELP,
     BTN_MY_FILES,
+    display_name,
     doc_hash,
     get_cancel_keyboard,
     get_confirm_delete_keyboard,
@@ -42,11 +42,15 @@ router = Router()
 
 class BotStates(StatesGroup):
     waiting_for_note = State()
-    waiting_for_question = State()
 
 
 def _user_id_str(message: Message) -> str:
     return str(message.from_user.id) if message.from_user else "unknown"
+
+
+def _format_size_mb(size_bytes: int) -> str:
+    return f"{size_bytes / (1024 * 1024):.1f} МБ"
+
 
 def _make_note_source(text: str) -> str:
     clean = " ".join(text.split())
@@ -55,9 +59,10 @@ def _make_note_source(text: str) -> str:
     return f"Заметка: {preview} [{suffix}]"
 
 
-
-def _format_size_mb(size_bytes: int) -> str:
-    return f"{size_bytes / (1024 * 1024):.1f} МБ"
+def _make_photo_name(unique_id: str) -> str:
+    stamp = datetime.now().strftime("%d.%m %H-%M")
+    suffix = hashlib.sha1(f"{time.time_ns()}:{unique_id}".encode("utf-8")).hexdigest()[:4]
+    return f"Фото {stamp} [{suffix}].jpg"
 
 
 def _split_message(text: str, limit: int = TELEGRAM_MESSAGE_LIMIT) -> list[str]:
@@ -100,7 +105,7 @@ def _format_documents_list(
     )
     lines = [header]
     for i, doc in enumerate(documents, 1):
-        lines.append(f"{i}. {doc['source']} ({doc['chunks']} чанков)")
+        lines.append(f"{i}. {display_name(doc['source'])} ({doc['chunks']} чанков)")
     if not delete_mode:
         lines.append("\nНажми на кнопку под сообщением, чтобы удалить файл:")
     return "\n".join(lines)
@@ -110,12 +115,12 @@ def _help_text() -> str:
     exts = ", ".join(sorted(supported_extensions()))
     return (
         "Привет! Я твой локальный «Второй мозг».\n\n"
-        "Всё управление через кнопки внизу:\n"
-        "• «❓ Задать вопрос» (или просто напиши сообщение): поищу ответ в твоих документах.\n"
+        "Как пользоваться:\n"
+        "• Просто напиши вопрос в чат: поищу ответ в твоих документах.\n"
+        "• Отправь файл или фото прямо в чат: проиндексирую его (до 20 МБ, для сканов работает OCR).\n"
         "• «➕ Добавить текст»: сохранить текстовую заметку.\n"
         "• «📚 Мои файлы»: посмотреть список загруженных файлов.\n"
-        "• «🗑 Удалить файл»: выбрать и удалить документ кнопкой.\n"
-        "• Отправить файл или фото прямо в чат: проиндексирую его (до 20 МБ, для сканов работает OCR).\n\n"
+        "• «🗑 Удалить файл»: выбрать и удалить нужный документ или заметку кнопкой.\n\n"
         f"Поддерживаемые форматы: {exts}"
     )
 
@@ -216,8 +221,9 @@ async def cb_delete_ask(callback: CallbackQuery, service: BrainService) -> None:
 
     await callback.answer()
     if callback.message:
+        title = display_name(target["source"])
         await callback.message.edit_text(
-            f"Точно удалить «{target['source']}» ({target['chunks']} чанков)?",
+            f"Точно удалить «{title}» ({target['chunks']} чанков)?",
             reply_markup=get_confirm_delete_keyboard(target_hash),
         )
 
@@ -233,7 +239,7 @@ async def cb_delete_confirm(callback: CallbackQuery, service: BrainService) -> N
         await callback.answer("Документ уже не найден.", show_alert=True)
     else:
         await asyncio.to_thread(service.delete_document, target["source"], user_id)
-        await callback.answer(f"Удалён «{target['source']}»")
+        await callback.answer(f"Удалён «{display_name(target['source'])}»")
 
     updated = await asyncio.to_thread(service.list_documents, user_id)
     if callback.message:
@@ -279,7 +285,7 @@ async def cmd_delete(
     removed = await asyncio.to_thread(service.delete_document, name, user_id)
     if removed:
         await message.answer(
-            f"Удалён «{name}» ({removed} чанков).",
+            f"Удалён «{display_name(name)}» ({removed} чанков).",
             reply_markup=get_main_keyboard(),
         )
     else:
@@ -298,15 +304,6 @@ async def btn_add_text(message: Message, state: FSMContext) -> None:
         reply_markup=get_cancel_keyboard(),
     )
 
-
-@router.message(F.text == BTN_ASK)
-async def btn_ask_question(message: Message, state: FSMContext) -> None:
-    await state.set_state(BotStates.waiting_for_question)
-    await message.answer(
-        "Напиши свой вопрос, и я поищу ответ в твоих документах.\n"
-        "Для выхода нажми «❌ Отмена».",
-        reply_markup=get_cancel_keyboard(),
-    )
 
 @router.message(BotStates.waiting_for_note, F.text & ~F.text.startswith("/"))
 async def handle_note_input(
@@ -346,35 +343,6 @@ async def handle_note_non_text(message: Message) -> None:
         "Сейчас я жду текст заметки.\n"
         "Пришли обычное текстовое сообщение или нажми «❌ Отмена», "
         "если хочешь отправить фото или файл.",
-        reply_markup=get_cancel_keyboard(),
-    )
-
-
-@router.message(BotStates.waiting_for_question, F.text & ~F.text.startswith("/"))
-async def handle_question_input(
-    message: Message,
-    bot: Bot,
-    state: FSMContext,
-    service: BrainService,
-    model_lock: asyncio.Lock,
-) -> None:
-    question = (message.text or "").strip()
-    if not question:
-        await message.answer(
-            "Напиши вопрос текстом или нажми «❌ Отмена».",
-            reply_markup=get_cancel_keyboard(),
-        )
-        return
-
-    await state.clear()
-    await _answer_question(message, bot, question, service, model_lock)
-
-
-@router.message(BotStates.waiting_for_question)
-async def handle_question_non_text(message: Message) -> None:
-    await message.answer(
-        "Сейчас я жду вопрос текстом.\n"
-        "Напиши сообщение или нажми «❌ Отмена», чтобы загрузить фото или файл.",
         reply_markup=get_cancel_keyboard(),
     )
 
@@ -504,7 +472,7 @@ async def handle_photo(
         return
 
     photo = message.photo[-1]
-    safe_name = f"photo_{photo.file_unique_id}.jpg"
+    safe_name = _make_photo_name(photo.file_unique_id)
     user_id = _user_id_str(message)
     user_dir = UPLOADS_DIR / user_id
     user_dir.mkdir(parents=True, exist_ok=True)
@@ -541,16 +509,14 @@ async def cmd_ask(
     service: BrainService,
     model_lock: asyncio.Lock,
 ) -> None:
+    await state.clear()
     if not command.args or not command.args.strip():
-        await state.set_state(BotStates.waiting_for_question)
         await message.answer(
-            "Напиши свой вопрос, и я поищу ответ в твоих документах.\n"
-            "Для выхода нажми «❌ Отмена».",
-            reply_markup=get_cancel_keyboard(),
+            "Просто напиши свой вопрос обычным сообщением в чат.",
+            reply_markup=get_main_keyboard(),
         )
         return
 
-    await state.clear()
     await _answer_question(message, bot, command.args.strip(), service, model_lock)
 
 

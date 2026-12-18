@@ -11,6 +11,10 @@ from core.vectorstore import VectorStore
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CHROMA_DIR = PROJECT_ROOT / "chroma_db"
 MAX_SOURCES = 3
+# Чанки дальше этого косинусного расстояния считаются не относящимися к вопросу.
+# Значение подбирается на своих документах: python -m tools.check_relevance
+DEFAULT_MAX_DISTANCE = 0.25
+NOT_FOUND_ANSWER = "В твоих документах про это ничего не нашлось."
 NO_ANSWER_MARKER = "нет ответа"
 PAGE_TYPES = {"pdf"}
 
@@ -49,6 +53,7 @@ class BrainService:
         vectorstore: VectorStore | None = None,
         generator: Generator | None = None,
         max_sources: int = MAX_SOURCES,
+        max_distance: float | None = DEFAULT_MAX_DISTANCE,
         no_answer_marker: str = NO_ANSWER_MARKER,
         debug: bool = False,
     ) -> None:
@@ -58,6 +63,8 @@ class BrainService:
         self._vectorstore = vectorstore
         self._generator = generator
         self.max_sources = max_sources
+        # None = не отсекать чанки по релевантности
+        self.max_distance = max_distance
         self.no_answer_marker = no_answer_marker
         self.debug = debug
 
@@ -191,6 +198,16 @@ class BrainService:
                 break
         return sources
 
+    def filter_relevant(self, chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Оставляет только чанки, достаточно близкие к вопросу.
+
+        Если метрика коллекции старая (не cosine) или порог выключен, фильтр
+        не применяется: сравнивать расстояния с порогом в другой метрике нельзя.
+        """
+        if self.max_distance is None or not self.vectorstore.is_cosine:
+            return chunks
+        return [c for c in chunks if c["distance"] <= self.max_distance]
+
     def ask_question(
         self,
         question: str,
@@ -203,12 +220,6 @@ class BrainService:
             top_k=top_k,
             user_id=user_id,
         )
-        if not context_chunks:
-            return {
-                "answer": "По вашему запросу информация не найдена",
-                "sources": [],
-            }
-
         if self.debug:
             for c in context_chunks:
                 meta = c["metadata"]
@@ -216,7 +227,15 @@ class BrainService:
                     f"[{c['distance']:.3f}] {meta['source']} стр.{meta.get('page')}: {c['text'][:80]!r}"
                 )
 
+        context_chunks = self.filter_relevant(context_chunks)
+        if not context_chunks:
+            return {"answer": NOT_FOUND_ANSWER, "sources": [], "found": False}
+
         answer = self.generator.generate_answer(question, context_chunks)
         if self.no_answer_marker in answer.lower():
-            return {"answer": answer, "sources": []}
-        return {"answer": answer, "sources": self.collect_sources(context_chunks)}
+            return {"answer": answer, "sources": [], "found": False}
+        return {
+            "answer": answer,
+            "sources": self.collect_sources(context_chunks),
+            "found": True,
+        }

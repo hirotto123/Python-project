@@ -6,7 +6,7 @@ import certifi
 from aiogram import Bot, Dispatcher
 from aiogram.fsm.storage.memory import MemoryStorage
 
-from bot.config import BOT_TOKEN
+from bot.config import BOT_TOKEN, MAX_DISTANCE
 from bot.handlers import router
 from core.service import BrainService
 
@@ -25,7 +25,7 @@ async def main() -> None:
         )
 
     logging.info("Инициализация BrainService (модели и ChromaDB)...")
-    service = BrainService()
+    service = BrainService(max_distance=MAX_DISTANCE)
     await asyncio.to_thread(service.initialize)
     logging.info("BrainService готов к работе!")
 

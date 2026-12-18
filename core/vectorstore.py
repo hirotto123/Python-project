@@ -1,7 +1,14 @@
+import logging
 import uuid
 from typing import Any
 
 import chromadb
+
+logger = logging.getLogger(__name__)
+
+# Косинусное расстояние: 0 = тексты совпадают по смыслу, ~1 = не связаны.
+# Именно в этой метрике работает порог релевантности в BrainService.
+DISTANCE_SPACE = "cosine"
 
 
 class VectorStore:
@@ -9,7 +16,24 @@ class VectorStore:
         self, collection_name: str = "my_brain", persist_directory: str = "./chroma_db"
     ):
         self.client = chromadb.PersistentClient(path=persist_directory)
-        self.collection = self.client.get_or_create_collection(name=collection_name)
+        self.collection = self.client.get_or_create_collection(
+            name=collection_name, metadata={"hnsw:space": DISTANCE_SPACE}
+        )
+        self.is_cosine = self._check_space()
+
+    def _check_space(self) -> bool:
+        """У уже существующей коллекции метрику сменить нельзя: если она старая (L2),
+        порог релевантности считался бы неверно. Предупреждаем и просим мигрировать."""
+        space = (self.collection.metadata or {}).get("hnsw:space")
+        if space != DISTANCE_SPACE:
+            logger.warning(
+                "Коллекция использует метрику %r, а не %r. Порог релевантности "
+                "отключён. Запусти: python -m tools.migrate_to_cosine",
+                space or "l2 (по умолчанию)",
+                DISTANCE_SPACE,
+            )
+            return False
+        return True
 
     @staticmethod
     def _build_where(**conditions) -> dict | None:
