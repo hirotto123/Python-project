@@ -13,3 +13,5 @@ data/uploads/
 *.key
 chroma_db/
 data/
+.DS_Store
+chroma_db_backup_*
