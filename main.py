@@ -15,6 +15,9 @@ UPLOADS_DIR = Path(__file__).parent / "data" / "uploads"
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
 DEBUG = False
+MAX_SOURCES = 3  # сколько источников показывать под ответом
+NO_ANSWER_MARKER = "нет ответа"  # фраза из системного промпта в generator.py
+PAGE_TYPES = {"pdf"}  # у остальных форматов номер страницы ничего не значит
 
 print("Инициализация системы...")
 embedder = Embedder()  # загрузит модель эмбеддингов
@@ -94,11 +97,46 @@ def delete_document(name: str) -> int:
     return vectorstore.delete_file(name)
 
 
-def ask_question(question: str) -> str:
+def collect_sources(chunks: list[dict]) -> list[dict]:
+    """Уникальные источники из найденных чанков, в порядке релевантности."""
+    sources, seen = [], set()
+    for chunk in chunks:
+        meta = chunk["metadata"]
+        source = meta.get("source", "неизвестно")
+        page = meta.get("page") if meta.get("type") in PAGE_TYPES else None
+        key = (source, page)
+        if key in seen:
+            continue
+        seen.add(key)
+        sources.append({"source": source, "page": page, "ocr": bool(meta.get("ocr"))})
+        if len(sources) == MAX_SOURCES:
+            break
+    return sources
+
+
+def format_sources(sources: list[dict]) -> str:
+    if not sources:
+        return ""
+    lines = []
+    for s in sources:
+        name = (
+            "текст, добавленный вручную" if s["source"] == "user_input" else s["source"]
+        )
+        line = f"  • {name}"
+        if s["page"]:
+            line += f", стр. {s['page']}"
+        if s["ocr"]:
+            line += " (скан)"
+        lines.append(line)
+    return "Источники:\n" + "\n".join(lines)
+
+
+def ask_question(question: str) -> dict:
+    """Возвращает {"answer": str, "sources": list[dict]}. Бот сам оформит источники."""
     query_embedding = embedder.embed_single(question)
     context_chunks = vectorstore.search(query_embedding, top_k=5)
     if not context_chunks:
-        return "По вашему запросу информация не найдена"
+        return {"answer": "По вашему запросу информация не найдена", "sources": []}
 
     if DEBUG:
         for c in context_chunks:
@@ -107,7 +145,10 @@ def ask_question(question: str) -> str:
                 f"[{c['distance']:.3f}] {meta['source']} стр.{meta.get('page')}: {c['text'][:80]!r}"
             )
 
-    return generator.generate_answer(question, context_chunks)
+    answer = generator.generate_answer(question, context_chunks)
+    if NO_ANSWER_MARKER in answer.lower():
+        return {"answer": answer, "sources": []}
+    return {"answer": answer, "sources": collect_sources(context_chunks)}
 
 
 if __name__ == "__main__":
@@ -129,8 +170,11 @@ if __name__ == "__main__":
         elif user_input.startswith("ask "):
             question = user_input[4:]
             print("\nДумаю...")
-            answer = ask_question(question)
-            print(f"\nБот: {answer}\n")
+            result = ask_question(question)
+            print(f"\nБот: {result['answer']}")
+            if result["sources"]:
+                print(format_sources(result["sources"]))
+            print()
 
         elif user_input.startswith("load "):
             index_file(user_input[5:].strip().strip('"'))
