@@ -2,6 +2,9 @@
 import logging
 from pathlib import Path
 from typing import Any
+import hashlib
+import time
+
 
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatAction
@@ -44,6 +47,13 @@ class BotStates(StatesGroup):
 
 def _user_id_str(message: Message) -> str:
     return str(message.from_user.id) if message.from_user else "unknown"
+
+def _make_note_source(text: str) -> str:
+    clean = " ".join(text.split())
+    preview = clean[:32] + ("…" if len(clean) > 32 else "")
+    suffix = hashlib.sha1(f"{time.time_ns()}:{clean}".encode("utf-8")).hexdigest()[:4]
+    return f"Заметка: {preview} [{suffix}]"
+
 
 
 def _format_size_mb(size_bytes: int) -> str:
@@ -298,7 +308,6 @@ async def btn_ask_question(message: Message, state: FSMContext) -> None:
         reply_markup=get_cancel_keyboard(),
     )
 
-
 @router.message(BotStates.waiting_for_note, F.text & ~F.text.startswith("/"))
 async def handle_note_input(
     message: Message,
@@ -315,17 +324,18 @@ async def handle_note_input(
         return
 
     user_id = _user_id_str(message)
+    note_source = _make_note_source(text_to_add)
     async with model_lock:
         count = await asyncio.to_thread(
             service.index_text,
             text_to_add,
-            "user_input",
+            note_source,
             user_id,
         )
 
     await state.clear()
     await message.answer(
-        f"Заметка добавлена (чанков: {count}).",
+        f"Заметка сохранена как «{note_source}» (чанков: {count}).",
         reply_markup=get_main_keyboard(),
     )
 
@@ -389,17 +399,18 @@ async def cmd_add(
     await state.clear()
     text_to_add = command.args.strip()
     user_id = _user_id_str(message)
+    note_source = _make_note_source(text_to_add)
 
     async with model_lock:
         count = await asyncio.to_thread(
             service.index_text,
             text_to_add,
-            "user_input",
+            note_source,
             user_id,
         )
 
     await message.answer(
-        f"Заметка добавлена (чанков: {count}).",
+        f"Заметка сохранена как «{note_source}» (чанков: {count}).",
         reply_markup=get_main_keyboard(),
     )
 
