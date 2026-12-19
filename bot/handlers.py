@@ -1,154 +1,138 @@
-﻿import asyncio
-import hashlib
+import asyncio
 import logging
+import re
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatAction
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandObject, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
-from bot.config import UPLOADS_DIR
+from bot.config import FEEDBACK_PATH, UPLOADS_DIR
+from bot.feedback import AnswerCache, save_feedback
 from bot.keyboards import (
-    BTN_ADD_TEXT,
+    BTN_ADD_NOTE,
     BTN_CANCEL,
-    BTN_DELETE,
     BTN_HELP,
     BTN_MY_FILES,
-    display_name,
+    LEGACY_BTN_ADD,
+    LEGACY_BTN_ASK,
+    LEGACY_BTN_DELETE,
     doc_hash,
+    get_answer_keyboard,
     get_cancel_keyboard,
     get_confirm_delete_keyboard,
-    get_documents_keyboard,
+    get_files_keyboard,
     get_main_keyboard,
 )
+from bot.middlewares import AlbumMiddleware
+from bot.utils import (
+    FILES_PER_PAGE,
+    count_documents,
+    display_source,
+    edit_or_answer,
+    esc,
+    format_files_page,
+    format_sources_html,
+    pack_blocks,
+    paginate,
+    safe_edit,
+    split_message,
+)
 from core.parsers import supported_extensions
-from core.service import BrainService, format_sources
+from core.service import BrainService
 
 logger = logging.getLogger(__name__)
 
-TELEGRAM_MESSAGE_LIMIT = 4096
 MAX_FILE_SIZE_MB = 20
 MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
+PROGRESS_MIN_INTERVAL = 1.5  # сек между правками статуса при OCR
+# «запомни: ...» или «заметка - ...» в обычном сообщении сохраняет заметку без лишних кнопок
+QUICK_NOTE_RE = re.compile(r"^\s*(?:запомни|заметка)\s*[:\-–—]\s*(.+)$", re.I | re.S)
 
 router = Router()
+router.message.middleware(AlbumMiddleware())
 
 
 class BotStates(StatesGroup):
     waiting_for_note = State()
 
 
-def _user_id_str(message: Message) -> str:
+def _user_id(message: Message) -> str:
     return str(message.from_user.id) if message.from_user else "unknown"
 
 
-def _format_size_mb(size_bytes: int) -> str:
-    return f"{size_bytes / (1024 * 1024):.1f} МБ"
+def _formats_text() -> str:
+    return ", ".join(sorted(e.lstrip(".").upper() for e in supported_extensions()))
 
 
-def _make_note_source(text: str) -> str:
-    clean = " ".join(text.split())
-    preview = clean[:32] + ("…" if len(clean) > 32 else "")
-    suffix = hashlib.sha1(f"{time.time_ns()}:{clean}".encode("utf-8")).hexdigest()[:4]
-    return f"Заметка: {preview} [{suffix}]"
-
-
-def _make_photo_name(unique_id: str) -> str:
-    stamp = datetime.now().strftime("%d.%m %H-%M")
-    suffix = hashlib.sha1(f"{time.time_ns()}:{unique_id}".encode("utf-8")).hexdigest()[:4]
-    return f"Фото {stamp} [{suffix}].jpg"
-
-
-def _split_message(text: str, limit: int = TELEGRAM_MESSAGE_LIMIT) -> list[str]:
-    if len(text) <= limit:
-        return [text]
-
-    parts: list[str] = []
-    remaining = text
-    while len(remaining) > limit:
-        cut = remaining.rfind("\n", 0, limit)
-        if cut <= 0:
-            cut = remaining.rfind(" ", 0, limit)
-        if cut <= 0:
-            cut = limit
-        parts.append(remaining[:cut].rstrip())
-        remaining = remaining[cut:].lstrip()
-    if remaining:
-        parts.append(remaining)
-    return parts
-
-
-async def _send_long_message(message: Message, text: str) -> None:
-    for chunk in _split_message(text):
-        await message.answer(chunk, reply_markup=get_main_keyboard())
-
-
-def _format_documents_list(
-    documents: list[dict[str, Any]], delete_mode: bool = False
-) -> str:
-    if not documents:
-        return (
-            "Удалять пока нечего: в твоей базе нет документов."
-            if delete_mode
-            else "В твоей базе пока нет документов."
+def _welcome_text(doc_count: int) -> str:
+    if doc_count:
+        status = f"📚 В базе {count_documents(doc_count)}. Спрашивай или присылай новое."
+    else:
+        status = (
+            "База пока пуста. Пришли первый файл или фото "
+            f"({_formats_text()}, до {MAX_FILE_SIZE_MB} МБ) либо нажми «➕ Заметка»."
         )
-    header = (
-        "Выбери документ, который хочешь удалить:"
-        if delete_mode
-        else f"Документов в базе: {len(documents)}"
+    return (
+        "🧠 <b>Второй мозг</b>\n"
+        "Сохраняй файлы, фото и заметки, а потом задавай вопросы обычным сообщением. "
+        "Я найду ответ в твоих документах и покажу источники.\n\n"
+        f"{status}"
     )
-    lines = [header]
-    for i, doc in enumerate(documents, 1):
-        lines.append(f"{i}. {display_name(doc['source'])} ({doc['chunks']} чанков)")
-    if not delete_mode:
-        lines.append("\nНажми на кнопку под сообщением, чтобы удалить файл:")
-    return "\n".join(lines)
 
 
 def _help_text() -> str:
-    exts = ", ".join(sorted(supported_extensions()))
     return (
-        "Привет! Я твой локальный «Второй мозг».\n\n"
-        "Как пользоваться:\n"
-        "• Просто напиши вопрос в чат: поищу ответ в твоих документах.\n"
-        "• Отправь файл или фото прямо в чат: проиндексирую его (до 20 МБ, для сканов работает OCR).\n"
-        "• «➕ Добавить текст»: сохранить текстовую заметку.\n"
-        "• «📚 Мои файлы»: посмотреть список загруженных файлов.\n"
-        "• «🗑 Удалить файл»: выбрать и удалить нужный документ или заметку кнопкой.\n\n"
-        f"Поддерживаемые форматы: {exts}"
+        "<b>Как пользоваться</b>\n"
+        f"• <b>Файл или фото</b>: просто отправь в чат (до {MAX_FILE_SIZE_MB} МБ). "
+        "Со сканов и фото текст распознаю сам, можно слать несколько штук сразу.\n"
+        "• <b>Вопрос</b>: напиши обычным сообщением. Каждый вопрос я воспринимаю отдельно, "
+        "поэтому формулируй его целиком.\n"
+        "• <b>Заметка</b>: кнопка «➕ Заметка» или сообщение вида <code>запомни: текст</code>.\n"
+        "• <b>Мои файлы</b>: список документов, там же можно удалить любой.\n\n"
+        f"<b>Форматы:</b> {_formats_text()}\n\n"
+        "<b>Под ответом:</b> «🔎 Фрагменты» покажет, на чём он основан, "
+        "а 👍/👎 помогают настроить поиск.\n\n"
+        "<b>Команды:</b> /list, /add, /cancel, /help, /id"
     )
 
 
-async def _answer_question(
-    message: Message,
-    bot: Bot,
-    question: str,
-    service: BrainService,
-    model_lock: asyncio.Lock,
-) -> None:
-    user_id = _user_id_str(message)
-    await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
-
-    async with model_lock:
-        result = await asyncio.to_thread(service.ask_question, question, user_id)
-
-    reply = result["answer"]
-    sources_text = format_sources(result.get("sources", []))
-    if sources_text:
-        reply = f"{reply}\n\n{sources_text}"
-
-    await _send_long_message(message, reply)
+def _stage_text(stage: str, current: int | None, total: int | None) -> str | None:
+    if stage == "read":
+        return "📖 Читаю файл…"
+    if stage == "ocr":
+        return f"🔍 Распознаю текст: стр. {current} из {total}"
+    if stage == "embed":
+        return f"🧠 Индексирую ({total} фрагм.)…"
+    return None
 
 
-@router.message(Command("start", "help"))
+# ───────────────────────── старт, справка, отмена ─────────────────────────
+
+
+@router.message(Command("id"))
+async def cmd_id(message: Message) -> None:
+    await message.answer(f"Твой Telegram id: <code>{_user_id(message)}</code>")
+
+
+@router.message(Command("start"))
+async def cmd_start(message: Message, state: FSMContext, service: BrainService) -> None:
+    await state.clear()
+    documents = await asyncio.to_thread(service.list_documents, _user_id(message))
+    await message.answer(_welcome_text(len(documents)), reply_markup=get_main_keyboard())
+
+
+@router.message(Command("help"))
 @router.message(F.text == BTN_HELP)
-async def cmd_start_help(message: Message, state: FSMContext) -> None:
+async def cmd_help(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer(_help_text(), reply_markup=get_main_keyboard())
 
@@ -158,79 +142,95 @@ async def cmd_start_help(message: Message, state: FSMContext) -> None:
 async def cmd_cancel(message: Message, state: FSMContext) -> None:
     current = await state.get_state()
     await state.clear()
-    if current:
-        await message.answer("Действие отменено.", reply_markup=get_main_keyboard())
-    else:
-        await message.answer("Возвращаю главное меню.", reply_markup=get_main_keyboard())
+    await message.answer(
+        "Действие отменено." if current else "Главное меню.",
+        reply_markup=get_main_keyboard(),
+    )
+
+
+@router.message(F.text == LEGACY_BTN_ASK)
+async def legacy_ask(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await message.answer(
+        "Отдельная кнопка больше не нужна: просто напиши вопрос обычным сообщением 🙂",
+        reply_markup=get_main_keyboard(),
+    )
+
+
+# ───────────────────────── список файлов и удаление ─────────────────────────
+
+
+async def _render_files(
+    service: BrainService, user_id: str, page: int
+) -> tuple[str, Any]:
+    documents = await asyncio.to_thread(service.list_documents, user_id)
+    page_docs, page, total_pages = paginate(documents, page)
+    text = format_files_page(documents, page)
+    markup = None
+    if documents:
+        markup = get_files_keyboard(
+            page_docs, page * FILES_PER_PAGE + 1, page, total_pages
+        )
+    return text, markup
 
 
 @router.message(Command("list"))
-@router.message(F.text == BTN_MY_FILES)
+@router.message(F.text.in_({BTN_MY_FILES, LEGACY_BTN_DELETE}))
 async def cmd_list(message: Message, state: FSMContext, service: BrainService) -> None:
     await state.clear()
-    user_id = _user_id_str(message)
-    documents = await asyncio.to_thread(service.list_documents, user_id)
-    if not documents:
-        await message.answer(
-            _format_documents_list(documents, delete_mode=False),
-            reply_markup=get_main_keyboard(),
-        )
-        return
-
-    await message.answer(
-        _format_documents_list(documents, delete_mode=False),
-        reply_markup=get_documents_keyboard(documents),
-    )
+    text, markup = await _render_files(service, _user_id(message), 0)
+    await message.answer(text, reply_markup=markup or get_main_keyboard())
 
 
-@router.message(F.text == BTN_DELETE)
-async def btn_delete_menu(
-    message: Message, state: FSMContext, service: BrainService
-) -> None:
-    await state.clear()
-    user_id = _user_id_str(message)
-    documents = await asyncio.to_thread(service.list_documents, user_id)
-    if not documents:
-        await message.answer(
-            _format_documents_list(documents, delete_mode=True),
-            reply_markup=get_main_keyboard(),
-        )
-        return
+@router.callback_query(F.data.startswith("files:"))
+async def cb_files_page(callback: CallbackQuery, service: BrainService) -> None:
+    _, page = _parse_callback(callback.data)
+    text, markup = await _render_files(service, str(callback.from_user.id), page)
+    await callback.answer()
+    if isinstance(callback.message, Message):
+        await safe_edit(callback.message, text, markup)
 
-    await message.answer(
-        _format_documents_list(documents, delete_mode=True),
-        reply_markup=get_documents_keyboard(documents),
-    )
+
+@router.callback_query(F.data == "noop")
+async def cb_noop(callback: CallbackQuery) -> None:
+    await callback.answer()
+
+
+def _parse_callback(data: str) -> tuple[str, int]:
+    """'del_ask:<hash>:<page>' -> (hash, page). Старые кнопки без страницы дают page=0."""
+    parts = data.split(":")
+    target = parts[1] if len(parts) > 1 else ""
+    raw = target if parts[0] in {"files", "del_cancel"} else (parts[2] if len(parts) > 2 else "")
+    page = int(raw) if raw.isdecimal() and len(raw) <= 10 else 0
+    return target, page
 
 
 @router.callback_query(F.data.startswith("del_ask:"))
 async def cb_delete_ask(callback: CallbackQuery, service: BrainService) -> None:
-    target_hash = callback.data.split(":", 1)[1]
+    target_hash, page = _parse_callback(callback.data)
     user_id = str(callback.from_user.id)
     documents = await asyncio.to_thread(service.list_documents, user_id)
     target = next((d for d in documents if doc_hash(d["source"]) == target_hash), None)
 
     if not target:
         await callback.answer("Документ уже удалён или не найден.", show_alert=True)
-        if callback.message:
-            markup = get_documents_keyboard(documents) if documents else None
-            await callback.message.edit_text(
-                _format_documents_list(documents), reply_markup=markup
-            )
+        text, markup = await _render_files(service, user_id, page)
+        if isinstance(callback.message, Message):
+            await safe_edit(callback.message, text, markup)
         return
 
     await callback.answer()
-    if callback.message:
-        title = display_name(target["source"])
-        await callback.message.edit_text(
-            f"Точно удалить «{title}» ({target['chunks']} чанков)?",
-            reply_markup=get_confirm_delete_keyboard(target_hash),
+    if isinstance(callback.message, Message):
+        await safe_edit(
+            callback.message,
+            f"Удалить «{esc(display_source(target['source']))}»?",
+            get_confirm_delete_keyboard(target_hash, page),
         )
 
 
 @router.callback_query(F.data.startswith("del_ok:"))
 async def cb_delete_confirm(callback: CallbackQuery, service: BrainService) -> None:
-    target_hash = callback.data.split(":", 1)[1]
+    target_hash, page = _parse_callback(callback.data)
     user_id = str(callback.from_user.id)
     documents = await asyncio.to_thread(service.list_documents, user_id)
     target = next((d for d in documents if doc_hash(d["source"]) == target_hash), None)
@@ -239,265 +239,394 @@ async def cb_delete_confirm(callback: CallbackQuery, service: BrainService) -> N
         await callback.answer("Документ уже не найден.", show_alert=True)
     else:
         await asyncio.to_thread(service.delete_document, target["source"], user_id)
-        await callback.answer(f"Удалён «{display_name(target['source'])}»")
+        await callback.answer("Удалено")
 
-    updated = await asyncio.to_thread(service.list_documents, user_id)
-    if callback.message:
-        markup = get_documents_keyboard(updated) if updated else None
-        await callback.message.edit_text(
-            _format_documents_list(updated), reply_markup=markup
-        )
+    text, markup = await _render_files(service, user_id, page)
+    if isinstance(callback.message, Message):
+        await safe_edit(callback.message, text, markup)
 
 
-@router.callback_query(F.data == "del_cancel")
+@router.callback_query(F.data.startswith("del_cancel"))
 async def cb_delete_cancel(callback: CallbackQuery, service: BrainService) -> None:
-    user_id = str(callback.from_user.id)
-    documents = await asyncio.to_thread(service.list_documents, user_id)
+    _, page = _parse_callback(callback.data)
+    text, markup = await _render_files(service, str(callback.from_user.id), page)
     await callback.answer("Отменено")
-    if callback.message:
-        markup = get_documents_keyboard(documents) if documents else None
-        await callback.message.edit_text(
-            _format_documents_list(documents), reply_markup=markup
-        )
+    if isinstance(callback.message, Message):
+        await safe_edit(callback.message, text, markup)
 
 
 @router.message(Command("delete"))
 async def cmd_delete(
-    message: Message,
-    command: CommandObject,
-    state: FSMContext,
-    service: BrainService,
+    message: Message, command: CommandObject, state: FSMContext, service: BrainService
 ) -> None:
     await state.clear()
-    user_id = _user_id_str(message)
+    user_id = _user_id(message)
     if not command.args or not command.args.strip():
-        documents = await asyncio.to_thread(service.list_documents, user_id)
-        markup = (
-            get_documents_keyboard(documents) if documents else get_main_keyboard()
-        )
-        await message.answer(
-            _format_documents_list(documents, delete_mode=True),
-            reply_markup=markup,
-        )
+        text, markup = await _render_files(service, user_id, 0)
+        await message.answer(text, reply_markup=markup or get_main_keyboard())
         return
 
     name = command.args.strip().strip('"')
     removed = await asyncio.to_thread(service.delete_document, name, user_id)
     if removed:
-        await message.answer(
-            f"Удалён «{display_name(name)}» ({removed} чанков).",
-            reply_markup=get_main_keyboard(),
-        )
+        await message.answer(f"Удалено: «{esc(name)}».", reply_markup=get_main_keyboard())
     else:
         await message.answer(
-            f"Документ не найден: {name}.",
+            f"Документ не найден: «{esc(name)}». Точные имена смотри в «{BTN_MY_FILES}».",
             reply_markup=get_main_keyboard(),
         )
 
 
-@router.message(F.text == BTN_ADD_TEXT)
-async def btn_add_text(message: Message, state: FSMContext) -> None:
+# ───────────────────────── заметки ─────────────────────────
+
+
+async def _save_note(
+    message: Message, text: str, service: BrainService, model_lock: asyncio.Lock
+) -> None:
+    status = await message.answer("💾 Сохраняю заметку…", reply_markup=get_main_keyboard())
+    try:
+        async with model_lock:
+            result = await asyncio.to_thread(
+                service.index_text, text, None, _user_id(message)
+            )
+    except Exception:
+        logger.exception("Не удалось сохранить заметку")
+        await edit_or_answer(status, "❌ Не удалось сохранить заметку. Попробуй ещё раз.")
+        return
+    if result["status"] == "added":
+        await edit_or_answer(status, f"✅ Заметка сохранена: <b>{esc(result['file'])}</b>")
+    else:
+        await edit_or_answer(status, "⚠️ Пустой текст, сохранять нечего.")
+
+
+@router.message(Command("add"))
+@router.message(F.text.in_({BTN_ADD_NOTE, LEGACY_BTN_ADD}))
+async def cmd_add(
+    message: Message,
+    state: FSMContext,
+    service: BrainService,
+    model_lock: asyncio.Lock,
+    command: CommandObject | None = None,
+) -> None:
+    if command and command.args and command.args.strip():
+        await state.clear()
+        await _save_note(message, command.args.strip(), service, model_lock)
+        return
     await state.set_state(BotStates.waiting_for_note)
     await message.answer(
-        "Пришли текст заметки, и я сохраню его в базу.\n"
-        "Для выхода нажми «❌ Отмена».",
+        "Пришли текст заметки, и я сохраню его в базу.",
         reply_markup=get_cancel_keyboard(),
     )
+
+
+# ───────────────────────── файлы и фото ─────────────────────────
+# Эти хендлеры стоят ВЫШЕ обработчиков состояний: файл должен приниматься
+# в любой момент, а не упираться в «жду текст заметки».
+
+
+def _collect_jobs(album: list[Message]) -> tuple[list[dict[str, Any]], list[str]]:
+    jobs: list[dict[str, Any]] = []
+    rejected: list[str] = []
+    stamp = datetime.now().strftime("%d.%m %H:%M")
+    for m in album:
+        if m.document:
+            doc = m.document
+            name = Path(doc.file_name or f"document_{doc.file_unique_id}").name
+            ext = Path(name).suffix.lower()
+            if ext not in supported_extensions():
+                rejected.append(
+                    f"❌ <b>{esc(name)}</b>: формат {esc(ext or 'без расширения')} не поддерживается "
+                    f"(можно: {_formats_text()})"
+                )
+            elif doc.file_size == 0:
+                rejected.append(f"❌ <b>{esc(name)}</b>: файл пустой")
+            elif doc.file_size and doc.file_size > MAX_FILE_SIZE_BYTES:
+                rejected.append(
+                    f"❌ <b>{esc(name)}</b>: {doc.file_size / 1048576:.1f} МБ, а Telegram даёт "
+                    f"ботам скачивать файлы до {MAX_FILE_SIZE_MB} МБ. Сожми файл или раздели на части"
+                )
+            else:
+                jobs.append({"file_id": doc.file_id, "display": name, "disk": name})
+        elif m.photo:
+            photo = m.photo[-1]
+            jobs.append(
+                {
+                    "file_id": photo.file_id,
+                    "display": f"Фото {stamp}",
+                    "disk": f"photo_{photo.file_unique_id}.jpg",
+                }
+            )
+    return jobs, rejected
+
+
+@router.message(F.document | F.photo)
+async def handle_files(
+    message: Message,
+    bot: Bot,
+    state: FSMContext,
+    service: BrainService,
+    model_lock: asyncio.Lock,
+    album: list[Message],
+) -> None:
+    await state.clear()
+    jobs, rejected = _collect_jobs(album)
+    if not jobs:
+        for part in pack_blocks(rejected) or ["Нечего обрабатывать."]:
+            await message.answer(part, reply_markup=get_main_keyboard())
+        return
+
+    user_id = _user_id(message)
+    user_dir = UPLOADS_DIR / user_id
+    user_dir.mkdir(parents=True, exist_ok=True)
+    loop = asyncio.get_running_loop()
+
+    done_lines: list[str] = list(rejected)
+    many = len(jobs) > 1
+
+    def render(extra: str = "") -> str:
+        return "\n".join(done_lines + ([extra] if extra else []))
+
+    status = await message.answer("⬇️ Скачиваю…", reply_markup=get_main_keyboard())
+
+    # Правки статуса идут и из основного потока, и из потока прогресса. Lock и флаги
+    # не дают устаревшему тексту прогресса затереть итог: сеть не гарантирует порядок.
+    edit_lock = asyncio.Lock()
+    flags = {"job": 0, "closed": True}
+
+    async def set_status(text: str, job: int | None = None) -> None:
+        async with edit_lock:
+            if job is not None and (flags["closed"] or flags["job"] != job):
+                return
+            await safe_edit(status, text)
+
+    for idx, job in enumerate(jobs, 1):
+        label = f"<b>{esc(job['display'])}</b>"
+        if many:
+            label = f"[{idx}/{len(jobs)}] {label}"
+        dest = user_dir / f"{uuid4().hex}{Path(job['disk']).suffix.lower()}"
+        flags.update(job=idx, closed=True)
+
+        await set_status(render(f"{label}: ⬇️ скачиваю…"))
+        try:
+            file_info = await bot.get_file(job["file_id"])
+            if not file_info.file_path:
+                raise ValueError("Telegram не вернул путь к файлу")
+            await bot.download_file(file_info.file_path, destination=dest)
+        except TelegramBadRequest as e:
+            if "file is too big" in str(e).lower():
+                done_lines.append(
+                    f"❌ {label}: Telegram не даёт боту скачать файл больше {MAX_FILE_SIZE_MB} МБ"
+                )
+            else:
+                logger.exception("Не удалось скачать %s", job["display"])
+                done_lines.append(f"❌ {label}: не удалось скачать из Telegram")
+            dest.unlink(missing_ok=True)
+            continue
+        except Exception:
+            logger.exception("Не удалось скачать %s", job["display"])
+            done_lines.append(f"❌ {label}: не удалось скачать из Telegram")
+            dest.unlink(missing_ok=True)
+            continue
+
+        last = {"text": None, "t": 0.0, "stage": None}
+
+        def progress(
+            stage: str, cur: int | None, total: int | None,
+            _label=label, _idx=idx, _last=last,
+        ) -> None:
+            # вызывается из рабочего потока
+            text = _stage_text(stage, cur, total)
+            if text is None or text == _last["text"]:
+                return
+            now = time.monotonic()
+            # смену стадии показываем сразу, частые обновления страниц OCR прореживаем
+            if (
+                stage == "ocr"
+                and _last["stage"] == "ocr"
+                and now - _last["t"] < PROGRESS_MIN_INTERVAL
+            ):
+                return
+            _last["text"], _last["t"], _last["stage"] = text, now, stage
+            asyncio.run_coroutine_threadsafe(
+                set_status(render(f"{_label}: {text}"), job=_idx), loop
+            )
+
+        try:
+            if model_lock.locked():
+                await set_status(render(f"{label}: ⏳ в очереди, сейчас я занят другим запросом…"))
+            async with model_lock:
+                flags["closed"] = False
+                result = await asyncio.to_thread(
+                    service.index_file, dest, user_id, job["display"], progress
+                )
+        except Exception:
+            logger.exception("Сбой индексации %s", job["display"])
+            result = {"status": "error", "chunks": 0}
+        finally:
+            flags["closed"] = True
+            dest.unlink(missing_ok=True)
+
+        shown = f"<b>{esc(result.get('file') or job['display'])}</b>"
+        if many:
+            shown = f"[{idx}/{len(jobs)}] {shown}"
+        if result["status"] == "added":
+            done_lines.append(f"✅ {shown}: {result['chunks']} фрагм.")
+        elif result["status"] == "duplicate":
+            done_lines.append(f"↩️ {shown}: такой файл уже в базе")
+        elif result["status"] == "empty":
+            done_lines.append(f"⚠️ {shown}: не нашёл в файле текста")
+        else:
+            done_lines.append(
+                f"❌ {shown}: не удалось прочитать файл. Проверь, что он не повреждён"
+            )
+
+    added = sum(1 for ln in done_lines if ln.startswith("✅"))
+    footer = "\n\nТеперь можно задавать вопросы обычным сообщением." if added else ""
+    async with edit_lock:
+        await _deliver_answer(status, pack_blocks(done_lines + ([footer.strip()] if footer else [])), None)
+
+
+# ───────────────────────── состояние «жду заметку» ─────────────────────────
 
 
 @router.message(BotStates.waiting_for_note, F.text & ~F.text.startswith("/"))
 async def handle_note_input(
-    message: Message,
-    state: FSMContext,
-    service: BrainService,
-    model_lock: asyncio.Lock,
+    message: Message, state: FSMContext, service: BrainService, model_lock: asyncio.Lock
 ) -> None:
-    text_to_add = (message.text or "").strip()
-    if not text_to_add:
-        await message.answer(
-            "Пришли непустой текст или нажми «❌ Отмена».",
-            reply_markup=get_cancel_keyboard(),
-        )
+    text = (message.text or "").strip()
+    if not text:
+        await message.answer("Пришли непустой текст или нажми «❌ Отмена».",
+                             reply_markup=get_cancel_keyboard())
         return
-
-    user_id = _user_id_str(message)
-    note_source = _make_note_source(text_to_add)
-    async with model_lock:
-        count = await asyncio.to_thread(
-            service.index_text,
-            text_to_add,
-            note_source,
-            user_id,
-        )
-
     await state.clear()
-    await message.answer(
-        f"Заметка сохранена как «{note_source}» (чанков: {count}).",
-        reply_markup=get_main_keyboard(),
-    )
+    await _save_note(message, text, service, model_lock)
 
 
 @router.message(BotStates.waiting_for_note)
-async def handle_note_non_text(message: Message) -> None:
+async def handle_note_other(message: Message) -> None:
     await message.answer(
-        "Сейчас я жду текст заметки.\n"
-        "Пришли обычное текстовое сообщение или нажми «❌ Отмена», "
-        "если хочешь отправить фото или файл.",
+        "Сейчас я жду текст заметки. Напиши её сообщением или нажми «❌ Отмена».",
         reply_markup=get_cancel_keyboard(),
     )
 
 
-@router.message(Command("add"))
-async def cmd_add(
+# ───────────────────────── вопросы ─────────────────────────
+
+
+async def _deliver_answer(
+    status: Message, text_parts: list[str], markup: Any
+) -> Message:
+    """Первая часть заменяет статус «Ищу…», остальные уходят новыми сообщениями.
+    Кнопки получает последнее сообщение. Возвращает сообщение с кнопками."""
+    last_index = len(text_parts) - 1
+    target = await edit_or_answer(
+        status, text_parts[0], markup if last_index == 0 else None
+    )
+    for i, part in enumerate(text_parts[1:], 1):
+        target = await status.answer(part, reply_markup=markup if i == last_index else None)
+    return target
+
+
+async def _answer_question(
     message: Message,
-    command: CommandObject,
-    state: FSMContext,
+    bot: Bot,
+    question: str,
     service: BrainService,
     model_lock: asyncio.Lock,
+    answer_cache: AnswerCache,
 ) -> None:
-    if not command.args or not command.args.strip():
-        await state.set_state(BotStates.waiting_for_note)
-        await message.answer(
-            "Пришли текст заметки, и я сохраню его в базу.\n"
-            "Для выхода нажми «❌ Отмена».",
-            reply_markup=get_cancel_keyboard(),
-        )
+    user_id = _user_id(message)
+    queued = model_lock.locked()
+    status = await message.answer(
+        "⏳ Сейчас занят другим запросом, ты в очереди…" if queued else "🔍 Ищу в документах…"
+    )
+    try:
+        await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
+    except TelegramAPIError:
+        logger.debug("Не удалось показать индикатор набора")
+
+    try:
+        async with model_lock:
+            if queued:
+                await safe_edit(status, "🔍 Ищу в документах…")
+            result = await asyncio.to_thread(service.ask_question, question, user_id)
+    except Exception:
+        logger.exception("Ошибка при поиске ответа")
+        await edit_or_answer(status, "❌ Что-то пошло не так при поиске ответа. Попробуй ещё раз.")
         return
 
-    await state.clear()
-    text_to_add = command.args.strip()
-    user_id = _user_id_str(message)
-    note_source = _make_note_source(text_to_add)
+    answer = (result["answer"] or "").strip()
+    if not answer:
+        answer = "Не получилось сформулировать ответ. Попробуй переформулировать вопрос."
+    parts = [esc(p) for p in split_message(answer)]
 
-    async with model_lock:
-        count = await asyncio.to_thread(
-            service.index_text,
-            text_to_add,
-            note_source,
-            user_id,
-        )
+    if not result["found"]:
+        if not result["chunks"]:  # ничего релевантного: подсказываем, что делать
+            parts[-1] += "\n\nПопробуй сформулировать иначе или добавь нужный документ."
+        await _deliver_answer(status, parts, None)
+        return
 
-    await message.answer(
-        f"Заметка сохранена как «{note_source}» (чанков: {count}).",
-        reply_markup=get_main_keyboard(),
+    sources = format_sources_html(result["sources"])
+    if sources:
+        parts[-1:] = pack_blocks([parts[-1], *sources.splitlines()])
+    sent = await _deliver_answer(status, parts, get_answer_keyboard())
+    answer_cache.put(
+        sent.chat.id,
+        sent.message_id,
+        {
+            "user_id": user_id,
+            "question": question,
+            "answer": answer,
+            "chunks": result["chunks"],
+            "sources": result["sources"],
+            "best_distance": result.get("best_distance"),
+        },
     )
 
 
-@router.message(F.document)
-async def handle_document(
-    message: Message,
-    bot: Bot,
-    service: BrainService,
-    model_lock: asyncio.Lock,
-) -> None:
-    document = message.document
-    if document is None:
+@router.callback_query(F.data == "frag")
+async def cb_fragments(callback: CallbackQuery, answer_cache: AnswerCache) -> None:
+    msg = callback.message
+    entry = answer_cache.get(msg.chat.id, msg.message_id) if isinstance(msg, Message) else None
+    if not entry or entry["user_id"] != str(callback.from_user.id):
+        await callback.answer("Эти данные уже недоступны. Задай вопрос заново.", show_alert=True)
         return
+    await callback.answer()
+    blocks = ["<b>Фрагменты, на которых основан ответ:</b>"]
+    for i, chunk in enumerate(entry["chunks"], 1):
+        meta = chunk["metadata"]
+        label = display_source(meta.get("source", "неизвестно"))
+        if meta.get("type") == "pdf" and meta.get("page"):
+            label += f", стр. {meta['page']}"
+        blocks.append(f"<b>{i}. {esc(label)}</b>\n{esc(chunk['text'])}")
+    for text in pack_blocks(blocks):
+        await msg.answer(text)
 
-    raw_name = document.file_name or f"document_{document.file_unique_id}"
-    safe_name = Path(raw_name).name
-    ext = Path(safe_name).suffix.lower()
 
-    if ext not in supported_extensions():
-        exts = ", ".join(sorted(supported_extensions()))
-        await message.answer(
-            f"Формат {ext or 'без расширения'} не поддерживается.\n"
-            f"Поддерживаемые форматы: {exts}",
-            reply_markup=get_main_keyboard(),
-        )
+@router.callback_query(F.data.in_({"fb:up", "fb:down"}))
+async def cb_feedback(callback: CallbackQuery, answer_cache: AnswerCache) -> None:
+    msg = callback.message
+    entry = answer_cache.get(msg.chat.id, msg.message_id) if isinstance(msg, Message) else None
+    if not entry or entry["user_id"] != str(callback.from_user.id):
+        await callback.answer("Оценка недоступна. Задай вопрос заново.", show_alert=True)
         return
-
-    if document.file_size == 0:
-        await message.answer(
-            f"Файл «{safe_name}» пустой, в нём нет данных.",
-            reply_markup=get_main_keyboard(),
-        )
+    if entry.get("rated"):
+        await callback.answer("Оценка уже сохранена.")
         return
-
-    if document.file_size and document.file_size > MAX_FILE_SIZE_BYTES:
-        await message.answer(
-            f"Файл «{safe_name}» слишком большой ({_format_size_mb(document.file_size)}).\n"
-            f"Telegram позволяет ботам скачивать файлы до {MAX_FILE_SIZE_MB} МБ. "
-            "Сожми файл или разбей его на части.",
-            reply_markup=get_main_keyboard(),
-        )
+    rating = "up" if callback.data == "fb:up" else "down"
+    if not save_feedback(FEEDBACK_PATH, rating, entry["user_id"], entry):
+        await callback.answer("Не удалось сохранить оценку. Попробуй ещё раз.", show_alert=True)
         return
+    entry["rated"] = True
+    await _drop_rating_buttons(msg)
+    await callback.answer("Спасибо за оценку!")
 
-    user_id = _user_id_str(message)
-    user_dir = UPLOADS_DIR / user_id
-    user_dir.mkdir(parents=True, exist_ok=True)
-    dest_path = user_dir / safe_name
 
-    status_msg = await message.answer(f"Обрабатываю файл {safe_name}...")
+async def _drop_rating_buttons(msg: Message) -> None:
     try:
-        file_info = await bot.get_file(document.file_id)
-        if not file_info.file_path:
-            raise ValueError("Не удалось получить путь к файлу в Telegram.")
-        await bot.download_file(file_info.file_path, destination=dest_path)
-
-        async with model_lock:
-            result = await asyncio.to_thread(service.index_file, dest_path, user_id)
-
-        await status_msg.edit_text(result["message"])
-    except TelegramBadRequest as e:
-        if "file is too big" in str(e).lower():
-            await status_msg.edit_text(
-                f"Файл «{safe_name}» слишком большой. "
-                f"Telegram ограничивает скачивание для ботов до {MAX_FILE_SIZE_MB} МБ."
-            )
-        else:
-            logger.exception("TelegramBadRequest при скачивании %s", safe_name)
-            await status_msg.edit_text(
-                f"Не удалось скачать файл «{safe_name}» из Telegram."
-            )
-    except Exception:
-        logger.exception("Ошибка при обработке файла %s", safe_name)
-        await status_msg.edit_text(
-            f"Не удалось обработать файл «{safe_name}». "
-            "Проверь, что файл не повреждён, и попробуй ещё раз."
-        )
-    finally:
-        if dest_path.exists():
-            dest_path.unlink()
-
-
-@router.message(F.photo)
-async def handle_photo(
-    message: Message,
-    bot: Bot,
-    service: BrainService,
-    model_lock: asyncio.Lock,
-) -> None:
-    if not message.photo:
-        return
-
-    photo = message.photo[-1]
-    safe_name = _make_photo_name(photo.file_unique_id)
-    user_id = _user_id_str(message)
-    user_dir = UPLOADS_DIR / user_id
-    user_dir.mkdir(parents=True, exist_ok=True)
-    dest_path = user_dir / safe_name
-
-    status_msg = await message.answer("Распознаю текст на фото (OCR)...")
-    try:
-        file_info = await bot.get_file(photo.file_id)
-        if not file_info.file_path:
-            raise ValueError("Не удалось получить путь к фото в Telegram.")
-        await bot.download_file(file_info.file_path, destination=dest_path)
-
-        async with model_lock:
-            result = await asyncio.to_thread(service.index_file, dest_path, user_id)
-
-        await status_msg.edit_text(result["message"])
-    except Exception:
-        logger.exception("Ошибка при обработке фото %s", safe_name)
-        await status_msg.edit_text(
-            "Не удалось обработать фото. Попробуй отправить его ещё раз "
-            "или в более высоком качестве."
-        )
-    finally:
-        if dest_path.exists():
-            dest_path.unlink()
+        await msg.edit_reply_markup(reply_markup=get_answer_keyboard(with_rating=False))
+    except TelegramBadRequest:
+        pass
 
 
 @router.message(Command("ask"))
@@ -508,16 +637,16 @@ async def cmd_ask(
     state: FSMContext,
     service: BrainService,
     model_lock: asyncio.Lock,
+    answer_cache: AnswerCache,
 ) -> None:
     await state.clear()
     if not command.args or not command.args.strip():
         await message.answer(
-            "Просто напиши свой вопрос обычным сообщением в чат.",
+            "Просто напиши вопрос обычным сообщением, команда не нужна.",
             reply_markup=get_main_keyboard(),
         )
         return
-
-    await _answer_question(message, bot, command.args.strip(), service, model_lock)
+    await _answer_question(message, bot, command.args.strip(), service, model_lock, answer_cache)
 
 
 @router.message(StateFilter(None), F.text & ~F.text.startswith("/"))
@@ -526,7 +655,18 @@ async def handle_text(
     bot: Bot,
     service: BrainService,
     model_lock: asyncio.Lock,
+    answer_cache: AnswerCache,
 ) -> None:
-    if not message.text:
+    text = (message.text or "").strip()
+    if not text:
         return
-    await _answer_question(message, bot, message.text.strip(), service, model_lock)
+    quick = QUICK_NOTE_RE.match(text)
+    if quick:
+        await _save_note(message, quick.group(1).strip(), service, model_lock)
+        return
+    await _answer_question(message, bot, text, service, model_lock, answer_cache)
+
+
+@router.message(F.text.startswith("/"))
+async def handle_unknown_command(message: Message) -> None:
+    await message.answer("Не знаю такой команды. Список: /help", reply_markup=get_main_keyboard())

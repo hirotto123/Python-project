@@ -1,3 +1,4 @@
+import inspect
 from pathlib import Path
 
 from .docx_parser import parse_docx
@@ -20,11 +21,15 @@ def supported_extensions() -> set[str]:
     return set(PARSERS)
 
 
-def parse_file(path) -> list[dict]:
+def parse_file(path, progress=None) -> list[dict]:
     path = Path(path)
     if not path.is_file():
         raise FileNotFoundError(f"Файл не найден: {path}")
     extension = path.suffix.lower()
     if extension not in PARSERS:
         raise ValueError(f"Формат {extension} не поддерживается")
-    return PARSERS[extension](path)
+    parser = PARSERS[extension]
+    # progress(stage, current, total) поддерживают только парсеры с таким параметром (PDF с OCR)
+    if progress is not None and "progress" in inspect.signature(parser).parameters:
+        return parser(path, progress=progress)
+    return parser(path)

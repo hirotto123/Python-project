@@ -8,7 +8,7 @@ MIN_TEXT_LENGTH = 20  # меньше символов на странице = с
 OCR_DPI = 200
 
 
-def parse_pdf(path: Path) -> list[dict]:
+def parse_pdf(path: Path, progress=None) -> list[dict]:
     pages = []
     with pymupdf.open(path) as doc:
         for number, page in enumerate(doc, start=1):
@@ -17,6 +17,8 @@ def parse_pdf(path: Path) -> list[dict]:
 
             if len(text) < MIN_TEXT_LENGTH:
                 # Нет текстового слоя: рендерим страницу в картинку и распознаём
+                if progress is not None:
+                    progress("ocr", number, doc.page_count)
                 png = page.get_pixmap(dpi=OCR_DPI).tobytes("png")
                 text = ocr_image(png)
                 used_ocr = True

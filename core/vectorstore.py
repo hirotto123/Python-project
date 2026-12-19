@@ -95,7 +95,10 @@ class VectorStore:
         return len(result["ids"]) > 0
 
     def list_files(self, user_id: str | None = None) -> list[dict[str, Any]]:
-        """Список документов в базе: имя источника, тип и число чанков."""
+        """Список документов: имя источника, тип, число чанков, страниц (PDF) и дата добавления.
+
+        Сначала идут новые; у данных, добавленных до появления даты, она None.
+        """
         data = self.collection.get(
             where=self._build_where(user_id=user_id),
             include=["metadatas"],
@@ -105,10 +108,27 @@ class VectorStore:
             source = meta.get("source", "неизвестно")
             entry = files.setdefault(
                 source,
-                {"source": source, "type": meta.get("type", ""), "chunks": 0},
+                {
+                    "source": source,
+                    "type": meta.get("type", ""),
+                    "chunks": 0,
+                    "pages": set(),
+                    "added_at": None,
+                },
             )
             entry["chunks"] += 1
-        return sorted(files.values(), key=lambda f: f["source"].lower())
+            if meta.get("type") == "pdf" and meta.get("page") is not None:
+                entry["pages"].add(meta["page"])
+            added = meta.get("added_at")
+            if added and (entry["added_at"] is None or added < entry["added_at"]):
+                entry["added_at"] = added
+
+        result = list(files.values())
+        for entry in result:
+            entry["pages"] = len(entry["pages"]) or None
+        result.sort(key=lambda f: f["source"].lower())
+        result.sort(key=lambda f: f["added_at"] or "", reverse=True)
+        return result
 
     def delete_file(self, source: str, user_id: str | None = None) -> int:
         """Удаляет все чанки документа по имени источника. Возвращает число удалённых чанков."""
