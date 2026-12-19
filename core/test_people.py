@@ -21,6 +21,8 @@ class PeopleTests(unittest.TestCase):
         self.generator = Mock()
         self.generator.generate_answer.return_value = "Нет ответа"
         self.service = BrainService(embedder=Mock(), vectorstore=self.store, generator=self.generator)
+        # Эти тесты проверяют резервный путь с ответами генератора.
+        self.service.embedder.embed.return_value = []
 
     def test_split_list(self):
         question = "напиши всех кто не прошел стунестуденческую оценку преподавателя"
@@ -30,6 +32,28 @@ class PeopleTests(unittest.TestCase):
         self.assertEqual(result["sources"], [dict(source="photo.jpg", page=None, ocr=True)])
         self.store.page_chunks.assert_called_once_with(self.meta, "42")
         self.generator.generate_answer.assert_not_called()
+
+    def test_sop_query(self):
+        for question in ("кто не прошел соп", "Кто не прошёл СОП?", "Кто не прошли Соп?"):
+            with self.subTest(question=question):
+                result = self.service.ask_question(question, "42")
+                self.assertEqual(result["answer"].splitlines(), self.names)
+                self.assertEqual(result["sources"], [dict(source="photo.jpg", page=None, ocr=True)])
+                query = self.service.embedder.embed_single.call_args.args[0]
+                self.assertIn("студенческую оценку преподавания", query)
+        self.generator.generate_answer.assert_not_called()
+
+    def test_sop_in_document(self):
+        self.first["text"] = self.first["text"].replace("Студенческую оценку преподавания", "СОП")
+        result = self.service.ask_question("кто не прошел соп", "42")
+        self.assertEqual(result["cited_chunks"], [self.first, self.second])
+
+    def test_sop_preserves_constraints(self):
+        for question in ("Кто прошёл СОП?", "Кто не прошёл СОП по физике?"):
+            self.assertFalse(self.service.ask_question(question, "42")["found"])
+        question = "Кто написал сопроводительное письмо?"
+        self.service.ask_question(question, "42")
+        self.service.embedder.embed_single.assert_called_with(question)
 
     def test_pdf_list_with_line_break(self):
         self.meta.update(type="pdf", source="list.pdf", page=2, ocr=False)

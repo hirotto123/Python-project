@@ -15,11 +15,22 @@ def asks_for_people(question):
     return re.search(r"\b(?:кто|кого|фио|фамилии|всех)\b", question, re.I)
 
 
+_SOP = re.compile(r"\bсоп\b", re.I)
+_ASSESSMENT = "студенческую оценку преподавания"
+
+
+def expand_people_query(question: str) -> str:
+    """Уточняем значение СОП только в вопросах о прохождении оценки."""
+    if asks_for_people(question) and re.search(r"\bпрош(?:[её]л|ла|ли)\b", question, re.I):
+        return _SOP.sub(_ASSESSMENT, question)
+    return question
+
+
 def _matches(question, header):
     def tokens(text):
         return re.findall(r"\w+", text.casefold().replace("ё", "е"))
 
-    query, words = tokens(question), tokens(header)
+    query, words = tokens(question), tokens(_SOP.sub(_ASSESSMENT, header))
     if ("не" in query) != ("не" in words):
         return False
     if {"прошел", "прошли", "прошла"} & set(query):

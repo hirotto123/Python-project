@@ -1,16 +1,18 @@
 import hashlib
 import logging
 import os
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-from core.citations import resolve_quotes
 from core.chunker import split_text
+from core.citations import direct_notes, resolve_quotes
 from core.embedder import Embedder
+from core.evidence import select_evidence
 from core.generator import Generator
 from core.parsers import parse_file, supported_extensions
-from core.people import asks_for_people, extract_people
+from core.people import asks_for_people, expand_people_query, extract_people
 from core.vectorstore import VectorStore
 
 logger = logging.getLogger(__name__)
@@ -288,6 +290,7 @@ class BrainService:
     ) -> dict[str, Any]:
         """Возвращает answer, sources, found, а также chunks (на чём основан ответ)
         и best_distance (расстояние до лучшего найденного чанка)."""
+        question = expand_people_query(question)
         query_embedding = self.embedder.embed_single(question)
         found_chunks = self.vectorstore.search(
             query_embedding,
@@ -314,13 +317,19 @@ class BrainService:
         if not context_chunks:
             return result
 
-        people = None
+        direct = None
         if asks_for_people(question):
-            people = extract_people(
+            direct = extract_people(
                 question, context_chunks, lambda meta: self.vectorstore.page_chunks(meta, user_id)
             )
-        if people:
-            answer, cited = people
+        else:
+            direct = direct_notes(question, context_chunks)
+        if not direct:
+            evidence = select_evidence(question, context_chunks, query_embedding, self.embedder)
+            if evidence:
+                direct = evidence.quote, [evidence.chunk]
+        if direct:
+            answer, cited = direct
             texts = [(c["metadata"], c["text"]) for c in context_chunks]
             context_chunks = context_chunks + [
                 c for c in cited if (c["metadata"], c["text"]) not in texts

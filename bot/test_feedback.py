@@ -9,8 +9,8 @@ from unittest.mock import AsyncMock, Mock, patch
 from aiogram.types import Message
 
 from bot import handlers as h
-from bot.feedback import AnswerCache, ratings, stats
-from bot.ranking import FeedbackService
+from bot.feedback import AnswerCache, fragment_id, ratings, stats
+from bot.ranking import FeedbackService, rerank
 
 
 class FeedbackTests(unittest.IsolatedAsyncioTestCase):
@@ -74,6 +74,13 @@ class FeedbackTests(unittest.IsolatedAsyncioTestCase):
         self.cb.data = "reason:" + reason
         await h.cb_reason(self.cb, self.cache, self.state)
 
+    async def test_fragments_separate_sources_from_search(self):
+        await self.vote("up", 2)
+        await h.cb_fragments(self.cb, self.cache)
+        text = self.msg.answer.await_args.args[0]
+        self.assertLess(text.index("1. B"), text.index("Другие результаты поиска"))
+        self.assertLess(text.index("Другие результаты поиска"), text.index("2. A"))
+
     async def test_up(self):
         self.assertEqual(self.order(), "AB")
         await self.vote("up", 2)
@@ -95,9 +102,48 @@ class FeedbackTests(unittest.IsolatedAsyncioTestCase):
         self.cb.from_user.id = 42
         await self.reason("source:0")
         await self.reason("source:0")
-        self.assertEqual(self.order(), "BA")
+        self.assertEqual(self.order(), "B")
         self.assertEqual(len(ratings(self.path, "42")), 1)
         self.assertIn("Ошибочный источник: 1", stats(self.path, "42"))
+
+    async def test_reject_second_note(self):
+        self.question = "Когда поменять масло?"
+        for chunk, km in zip(self.chunks, [75600, 75340]):
+            chunk["metadata"]["type"] = "text"
+            chunk["text"] = f"Поменять масло на {km} км"
+
+        def ask(uid="42"):
+            return self.service.ask_question(self.question, uid)
+
+        await self.vote("down")
+        self.assertEqual(len(ask()["sources"]), 2)
+        await self.reason("source:1")
+        result = ask()
+        self.assertEqual(result["answer"], self.chunks[0]["text"])
+        self.assertEqual(result["cited_chunks"], self.chunks[:1])
+        self.assertEqual(len(ask("43")["sources"]), 2)
+        self.store.search.return_value = self.chunks[1:2]
+        self.assertFalse(ask()["found"])
+        self.chunks[1]["text"] = "Поменять масло на 79000 км"
+        self.assertIn("79000", ask()["answer"])
+
+    def test_group_like_preserves_explicit_rejection(self):
+        chunks = self.chunks[:2]
+        ids = [fragment_id(c) for c in chunks]
+        history = [
+            {"question": self.question, "rating": "down", "penalty_ids": ids[1:]},
+            {"question": self.question, "rating": "up", "fragment_ids": ids},
+        ]
+        self.assertEqual(rerank(chunks, self.question, history), chunks[:1])
+        history.append({"question": self.question, "rating": "up", "fragment_ids": ids[1:]})
+        self.assertIn(chunks[1], rerank(chunks, self.question, history))
+
+    async def test_related_question_only_reranks(self):
+        self.question = "Когда нужно менять масло в автомобиле?"
+        await self.vote("down")
+        await self.reason("source:0")
+        self.assertEqual(self.order(question="Когда менять масло в автомобиле?"), "BA")
+        self.assertEqual(self.order(question="Когда не нужно менять масло в автомобиле?"), "AB")
 
     async def test_no_citation(self):
         await self.vote("up", 99)

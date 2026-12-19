@@ -102,7 +102,7 @@ def _help_text() -> str:
         "• <b>Мои файлы</b>: список документов, там же можно удалить любой.\n\n"
         f"<b>Форматы:</b> {_formats_text()}\n\n"
         "<b>Под ответом:</b> «🔎 Фрагменты» покажет весь контекст поиска, "
-        "👍 повышает приоритет процитированных фрагментов. После 👎 укажи ошибочный источник, чтобы понизить его приоритет.\n\n"
+        "👍 повышает приоритет процитированных фрагментов. После 👎 выбери ошибочный источник. При повторе вопроса я исключу эти фрагменты, а для похожих вопросов понижу их приоритет.\n\n"
         "<b>Команды:</b> /list, /add, /cancel, /help, /id, /stats"
     )
 
@@ -613,8 +613,13 @@ async def cb_fragments(callback: CallbackQuery, answer_cache: AnswerCache) -> No
         await callback.answer("Эти данные уже недоступны. Задай вопрос заново.", show_alert=True)
         return
     await callback.answer()
-    blocks = ["<b>Фрагменты документов для ответа:</b>"]
-    for i, chunk in enumerate(entry["chunks"], 1):
+    used = set(entry["fragment_ids"])
+    chunks = sorted(entry["chunks"], key=lambda c: fragment_id(c) not in used)
+    blocks = ["<b>Источники ответа</b>" if used else "<b>Фрагменты из поиска</b>"]
+    for i, chunk in enumerate(chunks, 1):
+        if used and fragment_id(chunk) not in used:
+            blocks.append("<b>Другие результаты поиска</b>")
+            used.clear()
         meta = chunk["metadata"]
         label = display_source(meta.get("source", "неизвестно"))
         if meta.get("type") == "pdf" and meta.get("page"):
@@ -685,7 +690,7 @@ async def cb_reason(callback: CallbackQuery, answer_cache: AnswerCache, state: F
         await callback.answer("Не удалось сохранить причину.", show_alert=True)
         return
     entry.update(update)
-    await callback.answer("Снижу приоритет этих фрагментов." if reason == "source" else "Спасибо!")
+    await callback.answer("Для этого вопроса исключу отмеченные фрагменты." if reason == "source" else "Спасибо!")
     await _drop_rating_buttons(msg)
 
 

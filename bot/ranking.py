@@ -19,9 +19,10 @@ def terms(text):
 
 def rerank(chunks, question, history):
     tokens = terms(question)
-    if not tokens or len(chunks) < 2:
+    if not tokens or not chunks:
         return chunks
     adjustments = {}
+    exact = {}
     for row in reversed(history):
         ids = (
             row.get("fragment_ids") if row["rating"] == "up" else row.get("penalty_ids")
@@ -29,7 +30,13 @@ def rerank(chunks, question, history):
         if not ids:
             continue
         previous = terms(row.get("question") or "")
-        if tokens != previous:
+        if tokens == previous:
+            # Отказ для того же вопроса сильнее мягкой поправки для похожего.
+            # Лайк списка не отменяет явный отказ от отдельного источника.
+            if row["rating"] == "down" or len(row.get("sources") or ids) == 1:
+                for key in ids:
+                    exact.setdefault(key, row["rating"])
+        else:
             # Для близких формулировок
             # требуем общие слова и неизменные числа и отрицания.
             if not set(tokens).intersection(previous):
@@ -54,8 +61,11 @@ def rerank(chunks, question, history):
             adjustments.setdefault(key, -0.035 if row["rating"] == "up" else 0.035)
     if not adjustments:
         return chunks
+    # Отбор до генерации: смена порядка сама по себе не убирает
+    # отклонённую запись из ответа, перечисляющего все совпадения.
     return sorted(
-        chunks, key=lambda c: c["distance"] + adjustments.get(fragment_id(c), 0)
+        (c for c in chunks if exact.get(fragment_id(c)) != "down"),
+        key=lambda c: c["distance"] + adjustments.get(fragment_id(c), 0),
     )
 
 
@@ -74,7 +84,7 @@ class FeedbackService(BrainService):
             not request
             or not request[1]
             or not self.vectorstore.is_cosine
-            or len(accepted) < 2
+            or not accepted
         ):
             return accepted
         try:
