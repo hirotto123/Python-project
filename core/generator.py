@@ -23,13 +23,7 @@ class Generator:
     def generate_answer(self, query: str, context_chunks: list[dict[str, Any]]) -> str:
         context = self._format_context(context_chunks)
 
-        system_prompt = """Ты ассистент, который отвечает на вопросы ТОЛЬКО на основе предоставленного контекста.
-Правила:
-1. Используй только информацию из контекста.
-2. Если ответа нет в контексте, скажи "В предоставленных документах нет ответа на этот вопрос".
-3. Не придумывай информацию.
-4. Отвечай на русском языке.
-5. Будь краток и конкретен."""
+        system_prompt = """Найди ответ на вопрос в документах. Скопируй дословно только те полные предложения или строки, которые отвечают на вопрос. Каждую цитату пиши с новой строки. Не добавляй пояснений, номеров и названий источников. Если ответа нет, напиши только «В предоставленных документах нет ответа на этот вопрос»."""
 
         user_prompt = f"""Контекст:
 {context}
@@ -50,7 +44,7 @@ class Generator:
         model_inputs = self.tokenizer([text], return_tensors="pt").to(self.model.device)
 
         generated_ids = self.model.generate(
-            **model_inputs, max_new_tokens=512, temperature=0.2, do_sample=True
+            **model_inputs, max_new_tokens=512, do_sample=False
         )
 
         generated_ids = [

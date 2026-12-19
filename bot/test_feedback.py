@@ -50,7 +50,8 @@ class FeedbackTests(unittest.IsolatedAsyncioTestCase):
         self.state = AsyncMock()
 
     async def vote(self, rating, citation=1):
-        self.generator.generate_answer.return_value = f"Ответ ИСТОЧНИКИ: [{citation}]"
+        quote = {1: "A", 2: "B"}.get(citation, "Ответ")
+        self.generator.generate_answer.return_value = f"{quote} ИСТОЧНИКИ: [{citation}]"
         with patch.object(h, "_deliver_answer", new=AsyncMock(return_value=self.msg)):
             await h._answer_question(
                 self.msg,

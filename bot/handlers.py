@@ -86,7 +86,7 @@ def _welcome_text(doc_count: int) -> str:
     return (
         "🧠 <b>Второй мозг</b>\n"
         "Сохраняй файлы, фото и заметки, а потом задавай вопросы обычным сообщением. "
-        "Я найду ответ в твоих документах и покажу источники, если модель их укажет.\n\n"
+        "Я найду ответ в твоих документах и покажу источники, если найду точные цитаты.\n\n"
         f"{status}"
     )
 
@@ -538,24 +538,6 @@ async def _deliver_answer(
     return target
 
 
-def _parse_citations(answer: str, chunks: list) -> tuple[str, list]:
-    """Qwen может оставить ссылки в конце текста или вынести на новую строку."""
-    match = re.search(
-        r"(?<!\S)источники\s*:\s*(?P<refs>\[\d{1,3}\](?:[\s,;]+\[\d{1,3}\])*)[.!]?\s*\Z",
-        answer, re.IGNORECASE,
-    )
-    if not match:
-        body, _, tail = answer.strip().rpartition("\n")
-        if re.fullmatch(r"\s*источники\s*:\s*\d{1,3}(?:[ ,;]+\d{1,3})*\.?\s*", tail, re.IGNORECASE):
-            refs = tail
-        else:
-            return answer, []
-    else:
-        body, refs = answer[:match.start()], match["refs"]
-    ids = {int(n) for n in re.findall(r"\d+", refs)}
-    return body.strip(), [c for i, c in enumerate(chunks, 1) if i in ids]
-
-
 async def _answer_question(
     message: Message,
     bot: Bot,
@@ -585,7 +567,7 @@ async def _answer_question(
         return
 
     answer = (result["answer"] or "").strip()
-    answer, cited = _parse_citations(answer, result["chunks"])
+    cited = result["cited_chunks"]
     if not answer:
         answer = "Не получилось сформулировать ответ. Попробуй переформулировать вопрос."
     parts = [esc(p) for p in split_message(answer)]
@@ -596,8 +578,8 @@ async def _answer_question(
         await _deliver_answer(status, parts, None)
         return
 
-    cited_sources = service.collect_sources(cited)
-    sources = format_sources_html(cited_sources) or "Модель не указала проверяемую ссылку на фрагмент."
+    cited_sources = result["sources"]
+    sources = format_sources_html(cited_sources) or "Не удалось подтвердить ответ дословной цитатой. Проверь фрагменты."
     if sources:
         parts[-1:] = pack_blocks([parts[-1], *sources.splitlines()])
     sent = await _deliver_answer(status, parts, get_answer_keyboard())
@@ -631,7 +613,7 @@ async def cb_fragments(callback: CallbackQuery, answer_cache: AnswerCache) -> No
         await callback.answer("Эти данные уже недоступны. Задай вопрос заново.", show_alert=True)
         return
     await callback.answer()
-    blocks = ["<b>Фрагменты, переданные модели для поиска ответа:</b>"]
+    blocks = ["<b>Фрагменты документов для ответа:</b>"]
     for i, chunk in enumerate(entry["chunks"], 1):
         meta = chunk["metadata"]
         label = display_source(meta.get("source", "неизвестно"))

@@ -5,10 +5,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+from core.citations import resolve_quotes
 from core.chunker import split_text
 from core.embedder import Embedder
 from core.generator import Generator
 from core.parsers import parse_file, supported_extensions
+from core.people import asks_for_people, extract_people
 from core.vectorstore import VectorStore
 
 logger = logging.getLogger(__name__)
@@ -250,7 +252,7 @@ class BrainService:
     def delete_document(self, name: str, user_id: str | None = None) -> int:
         return self.vectorstore.delete_file(name, user_id=user_id)
 
-    def collect_sources(self, chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def collect_sources(self, chunks: list[dict[str, Any]], *, limit: bool = True) -> list[dict[str, Any]]:
         sources: list[dict[str, Any]] = []
         seen: set[tuple[str, Any]] = set()
         for chunk in chunks:
@@ -264,7 +266,7 @@ class BrainService:
             sources.append(
                 {"source": source, "page": page, "ocr": bool(meta.get("ocr"))}
             )
-            if len(sources) == self.max_sources:
+            if limit and len(sources) == self.max_sources:
                 break
         return sources
 
@@ -304,6 +306,7 @@ class BrainService:
         result: dict[str, Any] = {
             "answer": NOT_FOUND_ANSWER,
             "sources": [],
+            "cited_chunks": [],
             "found": False,
             "chunks": [],
             "best_distance": best_distance,
@@ -311,11 +314,27 @@ class BrainService:
         if not context_chunks:
             return result
 
-        answer = self.generator.generate_answer(question, context_chunks)
-        result["answer"] = answer
+        people = None
+        if asks_for_people(question):
+            people = extract_people(
+                question, context_chunks, lambda meta: self.vectorstore.page_chunks(meta, user_id)
+            )
+        if people:
+            answer, cited = people
+            texts = [(c["metadata"], c["text"]) for c in context_chunks]
+            context_chunks = context_chunks + [
+                c for c in cited if (c["metadata"], c["text"]) not in texts
+            ]
+        else:
+            answer = self.generator.generate_answer(question, context_chunks)
+            answer, cited = resolve_quotes(answer, context_chunks, question)
         result["chunks"] = context_chunks
+        if not answer:
+            return result
+        result["answer"] = answer
         if self.no_answer_marker in answer.lower():
             return result
         result["found"] = True
-        result["sources"] = self.collect_sources(context_chunks)
+        result["cited_chunks"] = cited
+        result["sources"] = self.collect_sources(cited, limit=False)
         return result

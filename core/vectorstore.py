@@ -86,6 +86,18 @@ class VectorStore:
             )
         return formatted_results
 
+    def page_chunks(self, meta, user_id):
+        where = self._build_where(
+            file_hash=meta["file_hash"], source=meta["source"],
+            page=meta.get("page"), user_id=user_id,
+        )
+        rows = self.collection.get(where=where, include=["documents", "metadatas"])
+        return [
+            {"text": text, "metadata": data}
+            for text, data in zip(rows["documents"], rows["metadatas"])
+            if data.get("user_id") == user_id and data.get("page") == meta.get("page")
+        ]
+
     def count(self) -> int:
         return self.collection.count()
 

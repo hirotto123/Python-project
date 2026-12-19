@@ -54,18 +54,6 @@ def create_dispatcher(
     return dp
 
 
-class CitingGenerator(Generator):
-    def generate_answer(self, query, context_chunks):
-        # Добавляем инструкцию только после поиска, сохраняя исходный вектор вопроса.
-        instruction = (
-            "\nВ конце ответа на отдельной строке напиши ИСТОЧНИКИ: "
-            "и номера только тех фрагментов, из которых взяты факты. "
-            "Пример для второго фрагмента: ИСТОЧНИКИ: [2]. "
-            "Если ответа нет, не добавляй эту строку."
-        )
-        return super().generate_answer(query + instruction, context_chunks)
-
-
 async def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -84,7 +72,7 @@ async def main() -> None:
         )
 
     logger.info("Инициализация BrainService (модели и ChromaDB)...")
-    generator = await asyncio.to_thread(CitingGenerator)
+    generator = await asyncio.to_thread(Generator)
     service = FeedbackService(max_distance=MAX_DISTANCE, generator=generator)
     await asyncio.to_thread(service.initialize)
     logger.info("BrainService готов к работе!")
