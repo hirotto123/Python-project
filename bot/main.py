@@ -13,6 +13,7 @@ from bot.feedback import AnswerCache
 from bot.handlers import router
 from bot.middlewares import AccessMiddleware
 from core.service import BrainService
+from core.generator import Generator
 
 os.environ.setdefault("SSL_CERT_FILE", certifi.where())
 
@@ -49,6 +50,18 @@ def create_dispatcher(
     return dp
 
 
+class CitingGenerator(Generator):
+    def generate_answer(self, query, context_chunks):
+        # Добавляем инструкцию только после поиска, сохраняя исходный вектор вопроса.
+        instruction = (
+            "\nВ конце ответа на отдельной строке напиши ИСТОЧНИКИ: "
+            "и номера только тех фрагментов, из которых взяты факты. "
+            "Пример для второго фрагмента: ИСТОЧНИКИ: [2]. "
+            "Если ответа нет, не добавляй эту строку."
+        )
+        return super().generate_answer(query + instruction, context_chunks)
+
+
 async def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -67,7 +80,8 @@ async def main() -> None:
         )
 
     logging.info("Инициализация BrainService (модели и ChromaDB)...")
-    service = BrainService(max_distance=MAX_DISTANCE)
+    generator = await asyncio.to_thread(CitingGenerator)
+    service = BrainService(max_distance=MAX_DISTANCE, generator=generator)
     await asyncio.to_thread(service.initialize)
     logging.info("BrainService готов к работе!")
 
