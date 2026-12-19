@@ -16,7 +16,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
 from bot.config import FEEDBACK_PATH, UPLOADS_DIR
-from bot.feedback import AnswerCache, save_feedback
+from bot.feedback import AnswerCache, fragment_id, save_feedback, stats
 from bot.keyboards import (
     BTN_ADD_NOTE,
     BTN_CANCEL,
@@ -26,6 +26,7 @@ from bot.keyboards import (
     LEGACY_BTN_ASK,
     LEGACY_BTN_DELETE,
     doc_hash,
+    feedback_options,
     get_answer_keyboard,
     get_cancel_keyboard,
     get_confirm_delete_keyboard,
@@ -55,7 +56,7 @@ MAX_FILE_SIZE_MB = 20
 MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
 PROGRESS_MIN_INTERVAL = 1.5  # сек между правками статуса при OCR
 # «запомни: ...» или «заметка - ...» в обычном сообщении сохраняет заметку без лишних кнопок
-QUICK_NOTE_RE = re.compile(r"^\s*(?:запомни|заметка)\s*[:\-–—]\s*(.+)$", re.I | re.S)
+QUICK_NOTE_RE = re.compile(r"^\s*(?:запомни|заметка)\s*[:\-–—]\s*(.+)$", re.IGNORECASE | re.DOTALL)
 
 router = Router()
 router.message.middleware(AlbumMiddleware())
@@ -63,6 +64,7 @@ router.message.middleware(AlbumMiddleware())
 
 class BotStates(StatesGroup):
     waiting_for_note = State()
+    correction = State()
 
 
 def _user_id(message: Message) -> str:
@@ -100,8 +102,8 @@ def _help_text() -> str:
         "• <b>Мои файлы</b>: список документов, там же можно удалить любой.\n\n"
         f"<b>Форматы:</b> {_formats_text()}\n\n"
         "<b>Под ответом:</b> «🔎 Фрагменты» покажет весь контекст поиска, "
-        "а 👍/👎 помогают настроить поиск.\n\n"
-        "<b>Команды:</b> /list, /add, /cancel, /help, /id"
+        "👍 повышает приоритет процитированных фрагментов. После 👎 укажи ошибочный источник, чтобы понизить его приоритет.\n\n"
+        "<b>Команды:</b> /list, /add, /cancel, /help, /id, /stats"
     )
 
 
@@ -116,6 +118,15 @@ def _stage_text(stage: str, current: int | None, total: int | None) -> str | Non
 
 
 # ───────────────────────── старт, справка, отмена ─────────────────────────
+
+
+@router.message(Command("stats"))
+async def cmd_stats(message: Message):
+    try:
+        text = await asyncio.to_thread(stats, FEEDBACK_PATH, _user_id(message))
+    except OSError:
+        text = "Не удалось прочитать оценки."
+    await message.answer(text)
 
 
 @router.message(Command("id"))
@@ -531,11 +542,11 @@ def _parse_citations(answer: str, chunks: list) -> tuple[str, list]:
     """Qwen может оставить ссылки в конце текста или вынести на новую строку."""
     match = re.search(
         r"(?<!\S)источники\s*:\s*(?P<refs>\[\d{1,3}\](?:[\s,;]+\[\d{1,3}\])*)[.!]?\s*\Z",
-        answer, re.I,
+        answer, re.IGNORECASE,
     )
     if not match:
         body, _, tail = answer.strip().rpartition("\n")
-        if re.fullmatch(r"\s*источники\s*:\s*\d{1,3}(?:[ ,;]+\d{1,3})*\.?\s*", tail, re.I):
+        if re.fullmatch(r"\s*источники\s*:\s*\d{1,3}(?:[ ,;]+\d{1,3})*\.?\s*", tail, re.IGNORECASE):
             refs = tail
         else:
             return answer, []
@@ -590,10 +601,18 @@ async def _answer_question(
     if sources:
         parts[-1:] = pack_blocks([parts[-1], *sources.splitlines()])
     sent = await _deliver_answer(status, parts, get_answer_keyboard())
+    groups = [
+        [fragment_id(c) for c in cited if c["metadata"].get("source") == source["source"]
+         and (source["page"] is None or c["metadata"].get("page") == source["page"])]
+        for source in cited_sources
+    ]
     answer_cache.put(
         sent.chat.id,
         sent.message_id,
         {
+            "feedback_id": uuid4().hex,
+            "source_groups": groups,
+            "fragment_ids": [key for group in groups for key in group],
             "user_id": user_id,
             "question": question,
             "answer": answer,
@@ -637,9 +656,81 @@ async def cb_feedback(callback: CallbackQuery, answer_cache: AnswerCache) -> Non
     if not save_feedback(FEEDBACK_PATH, rating, entry["user_id"], entry):
         await callback.answer("Не удалось сохранить оценку. Попробуй ещё раз.", show_alert=True)
         return
-    entry["rated"] = True
+    entry["rated"] = rating
+    if rating == "up":
+        await callback.answer("Спасибо! Учту фрагменты в похожих вопросах."
+                              if entry["fragment_ids"] else "Оценка сохранена. Источник не указан.")
+        await _drop_rating_buttons(msg)
+    else:
+        await callback.answer("Оценка сохранена. Что было не так?")
+        await msg.edit_reply_markup(reply_markup=feedback_options(entry["sources"]))
+
+
+@router.callback_query(F.data.startswith("reason:"))
+async def cb_reason(callback: CallbackQuery, answer_cache: AnswerCache, state: FSMContext):
+    msg = callback.message
+    entry = answer_cache.get(msg.chat.id, msg.message_id) if isinstance(msg, Message) else None
+    if not entry or entry["user_id"] != str(callback.from_user.id) or entry.get("rated") != "down":
+        await callback.answer("Уточнение недоступно.", show_alert=True)
+        return
+    if entry.get("reason"):
+        await callback.answer("Причина уже указана.")
+        return
+    reason = callback.data.split(":", 1)[1]
+    if reason == "correct":
+        if msg.chat.type != "private":
+            await callback.answer("Исправления доступны в личном чате.", show_alert=True)
+            return
+        await callback.answer()
+        await state.set_state(BotStates.correction)
+        await state.update_data(answer_id=msg.message_id)
+        await msg.answer("Пришли правильный ответ текстом. Сохраню его локально для анализа. "
+                         "Для отмены нажми /cancel.", reply_markup=get_cancel_keyboard())
+        return
+    update = {}
+    if reason.startswith("source:"):
+        options = {f"source:{i}": ids for i, ids in enumerate(entry["source_groups"])}
+        if not options.get(reason):
+            await callback.answer("Нет такого источника.")
+            return
+        update["penalty_ids"] = options[reason]
+        reason = "source"
+    elif reason not in ("wrong", "partial", "skip"):
+        await callback.answer("Неизвестная причина.")
+        return
+    update["reason"] = reason
+    if not save_feedback(FEEDBACK_PATH, "down", entry["user_id"], {**entry, **update}):
+        await callback.answer("Не удалось сохранить причину.", show_alert=True)
+        return
+    entry.update(update)
+    await callback.answer("Снижу приоритет этих фрагментов." if reason == "source" else "Спасибо!")
     await _drop_rating_buttons(msg)
-    await callback.answer("Спасибо за оценку!")
+
+
+@router.message(BotStates.correction, F.text & ~F.text.startswith("/"))
+async def receive_correction(message: Message, state: FSMContext, answer_cache: AnswerCache, bot: Bot):
+    data = await state.get_data()
+    entry = answer_cache.get(message.chat.id, data.get("answer_id"))
+    text = message.text.strip()
+    if not entry or entry["user_id"] != _user_id(message) or entry.get("reason"):
+        await state.clear()
+        await message.answer("Этот ответ уже недоступен для исправления.", reply_markup=get_main_keyboard())
+        return
+    if not text:
+        await message.answer("Введи текст или нажми /cancel.")
+        return
+    updated = dict(entry, reason="wrong", correction=text)
+    if not save_feedback(FEEDBACK_PATH, "down", entry["user_id"], updated):
+        await message.answer("Не удалось записать исправление. Повтори или нажми /cancel.")
+        return
+    entry.update(updated)
+    await state.clear()
+    await message.answer("Исправление сохранено для анализа.", reply_markup=get_main_keyboard())
+    try:
+        await bot.edit_message_reply_markup(chat_id=message.chat.id, message_id=data["answer_id"],
+                                            reply_markup=get_answer_keyboard(with_rating=False))
+    except TelegramAPIError:
+        logger.debug("Не удалось обновить кнопки")
 
 
 async def _drop_rating_buttons(msg: Message) -> None:

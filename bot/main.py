@@ -12,15 +12,19 @@ from bot.config import ALLOWED_USERS, BOT_TOKEN, MAX_DISTANCE
 from bot.feedback import AnswerCache
 from bot.handlers import router
 from bot.middlewares import AccessMiddleware
-from core.service import BrainService
+from bot.ranking import FeedbackService
 from core.generator import Generator
+from core.service import BrainService
 
 os.environ.setdefault("SSL_CERT_FILE", certifi.where())
+
+logger = logging.getLogger(__name__)
 
 COMMANDS = [
     BotCommand(command="start", description="О боте"),
     BotCommand(command="list", description="Мои файлы"),
     BotCommand(command="add", description="Сохранить заметку"),
+    BotCommand(command="stats", description="Мои оценки"),
     BotCommand(command="help", description="Справка"),
     BotCommand(command="cancel", description="Отмена"),
 ]
@@ -74,22 +78,22 @@ async def main() -> None:
             "Не задан BOT_TOKEN. Создайте файл .env на основе .env.example и укажите токен бота."
         )
     if not ALLOWED_USERS:
-        logging.warning(
+        logger.warning(
             "ALLOWED_USERS не задан: ботом сможет пользоваться любой, кто его найдёт. "
             "Свой id покажет команда /id, затем добавь в .env: ALLOWED_USERS=<id>"
         )
 
-    logging.info("Инициализация BrainService (модели и ChromaDB)...")
+    logger.info("Инициализация BrainService (модели и ChromaDB)...")
     generator = await asyncio.to_thread(CitingGenerator)
-    service = BrainService(max_distance=MAX_DISTANCE, generator=generator)
+    service = FeedbackService(max_distance=MAX_DISTANCE, generator=generator)
     await asyncio.to_thread(service.initialize)
-    logging.info("BrainService готов к работе!")
+    logger.info("BrainService готов к работе!")
 
     bot = create_bot(BOT_TOKEN)
     await bot.set_my_commands(COMMANDS)
     dp = create_dispatcher(service)
 
-    logging.info("Запуск polling...")
+    logger.info("Запуск polling...")
     await dp.start_polling(bot)
 
 

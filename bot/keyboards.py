@@ -91,3 +91,18 @@ def get_answer_keyboard(with_rating: bool = True) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="👎", callback_data="fb:down"),
         ]
     return InlineKeyboardMarkup(inline_keyboard=[row])
+
+
+def feedback_options(sources):
+    rows = [[InlineKeyboardButton(text="🔎 Фрагменты", callback_data="frag")]]
+    for i, source in enumerate(sources):
+        name = source["source"]
+        page = source.get("page")
+        label = f"{name[:35]} · стр. {page}" if page else name[:40]
+        rows.append([InlineKeyboardButton(
+            text=f"Не тот источник №{i+1} · {label}", callback_data=f"reason:source:{i}"
+        )])
+    for key, text in [("wrong", "Ответ неверный"), ("partial", "Ответ неполный"),
+                      ("correct", "✍️ Предложить свой ответ"), ("skip", "Без уточнения")]:
+        rows.append([InlineKeyboardButton(text=text, callback_data=f"reason:{key}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
