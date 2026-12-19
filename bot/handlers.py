@@ -528,14 +528,19 @@ async def _deliver_answer(
 
 
 def _parse_citations(answer: str, chunks: list) -> tuple[str, list]:
-    """Принимаем только отдельную служебную строку в конце ответа."""
-    body, _, tail = answer.strip().rpartition("\n")
-    match = re.fullmatch(r"\s*источники\s*:\s*(.*)", tail, re.I)
+    """Qwen может оставить ссылки в конце текста или вынести на новую строку."""
+    match = re.search(
+        r"(?<!\S)источники\s*:\s*(?P<refs>\[\d{1,3}\](?:[\s,;]+\[\d{1,3}\])*)[.!]?\s*\Z",
+        answer, re.I,
+    )
     if not match:
-        return answer, []
-    refs = match.group(1).strip().rstrip(".")
-    if not re.fullmatch(r"\[?\d{1,3}\]?(?:[ ,;]+\[?\d{1,3}\]?)*", refs):
-        return body.strip(), []
+        body, _, tail = answer.strip().rpartition("\n")
+        if re.fullmatch(r"\s*источники\s*:\s*\d{1,3}(?:[ ,;]+\d{1,3})*\.?\s*", tail, re.I):
+            refs = tail
+        else:
+            return answer, []
+    else:
+        body, refs = answer[:match.start()], match["refs"]
     ids = {int(n) for n in re.findall(r"\d+", refs)}
     return body.strip(), [c for i, c in enumerate(chunks, 1) if i in ids]
 
